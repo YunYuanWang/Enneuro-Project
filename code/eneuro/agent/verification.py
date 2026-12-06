@@ -143,3 +143,9 @@ class TrialVerification:
         return {"history": str(self._history) if self._history.is_file() else None, "active": self._active,
                 "replay_completed_epochs": self._replayed_epochs, "replay_elapsed_s": self._replay_elapsed_s,
                 "max_replays_per_trial": 1}
+
+    def restore(self, summary, next_trial: int) -> None:
+        self._ids = count(next_trial)
+        self._active = summary.get("active")
+        self._replayed_epochs = summary.get("replay_completed_epochs", 0)
+        self._replay_elapsed_s = summary.get("replay_elapsed_s", 0.0)

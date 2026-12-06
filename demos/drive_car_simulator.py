@@ -27,27 +27,39 @@ LOGGER = logging.getLogger(__name__)
 class DriverModel:
     def __init__(self, checkpoint: Path, *, device: str = "cpu"):
         sys.path.insert(0, str(ROOT / "code"))
-        from eneuro.agent.car_executor import preprocess_camera_image
+        from eneuro.agent.car_executor import CAMERA_PREPROCESSORS
         from eneuro.base import Config, Tensor
         from eneuro.nn.resnet18_regression import ResNet18Regressor
+        from eneuro.utils.model_archive import read_manifest
         from eneuro.utils.serializer import Serializer
 
-        config_file = checkpoint.with_suffix(".config.json")
-        config = json.loads(config_file.read_text(encoding="utf-8"))["model_config"]
-        if config["type"] != "ResNet18Regressor" or "steering" not in config["target_names"]:
-            raise ValueError("需要包含转向预测的 ResNet18Regressor 权重")
+        is_package = checkpoint.suffix.lower() == ".npz"
+        if is_package:
+            config = read_manifest(checkpoint)["model_config"] or {}
+        else:
+            config_file = checkpoint.with_suffix(".config.json")
+            config = json.loads(config_file.read_text(encoding="utf-8"))["model_config"]
+        if "steering" not in config.get("target_names", ()) or (not is_package and config.get("type") != "ResNet18Regressor"):
+            raise ValueError("需要包含转向预测的 EnNeuro 模型包或 ResNet18Regressor 检查点")
         self.image_size = tuple(config["image_size"])
         self.target_names = config["target_names"]
         normalization = config["target_normalization"]
         self.means = [normalization[name]["mean"] for name in self.target_names]
         self.scales = [normalization[name]["scale"] for name in self.target_names]
-        self.preprocess = preprocess_camera_image
+        input_format = config.get("preprocessing", "rgb")
+        if input_format not in CAMERA_PREPROCESSORS:
+            raise ValueError(f"不支持的图像预处理方式：{input_format}")
+        self.preprocess = CAMERA_PREPROCESSORS[input_format]
         self.config = Config
         self.tensor = Tensor
         self.device = device
-        self.model = ResNet18Regressor(out_features=config["out_features"])
-        self.epoch = Serializer.load_checkpoint_binary(checkpoint, self.model, SimpleNamespace())
-        self.model.to(device)
+        if is_package:
+            self.model = Serializer.load_model(checkpoint, device=device)
+            self.epoch = config.get("epoch", 0)
+        else:
+            self.model = ResNet18Regressor(out_features=config["out_features"])
+            self.epoch = Serializer.load_checkpoint_binary(checkpoint, self.model, SimpleNamespace())
+            self.model.to(device)
 
     def predict(self, image: bytes) -> dict[str, float]:
         frame = self.preprocess(image, self.image_size)
@@ -140,7 +152,7 @@ async def serve_simulator(model: DriverModel, image_folder: Path | None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path, nargs="?",
-                        help="本项目生成的终训权重 .bin，需与同名 .config.json 放在一起")
+                        help="EnNeuro .npz 模型包，或与同名 .config.json 配套的 .bin 检查点")
     parser.add_argument("image_folder", type=Path, nargs="?", help="可选的摄像头图像保存目录")
     parser.add_argument("--check-image", type=Path, help="对一张图片推理并打印四项预测")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="模拟器推理设备")

@@ -37,3 +37,4 @@ code/metrics/
 data/
 tmp/
 *.zip
+artifacts/

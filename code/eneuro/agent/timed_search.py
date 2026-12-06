@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import TextIO
 
 from ..profiling import ProfileSession
+from ..utils.model_archive import atomic_path
 from ._profiling import Profiling, profile_phase, profile_reference, profile_run, profile_window
 from .critic import TrialCritic
 from .evaluation import _search_method, plot_anytime
@@ -33,6 +34,17 @@ class _ConsoleLogger(EventLogger):
         super().__init__()
         self.stream, self.start, self.budget_s = stream, start, budget_s
         self.format_validation = format_validation
+        self.on_feedback: Callable[[], None] | None = None
+
+    def restore_events(self, history: Sequence[dict], completed_trials: int) -> None:
+        for event in history:
+            trial_id = event["trial_id"]
+            if trial_id is not None and trial_id >= completed_trials:
+                continue
+            restored = AgentEvent(len(self.events), event["event"], trial_id, event["payload"])
+            self.events.append(restored)
+            self.stream.write(json.dumps(restored.to_dict(), allow_nan=False) + "\n")
+        self.stream.flush()
 
     def emit(self, event, trial_id=None, **payload):
         elapsed = time.perf_counter() - self.start
@@ -45,6 +57,8 @@ class _ConsoleLogger(EventLogger):
                   f"lr={config['lr']:.4g} batch={config['batch_size']} | "
                   f"剩余 {max(0, self.budget_s - elapsed):.1f}s", flush=True)
         elif event == "feedback":
+            if self.on_feedback is not None:
+                self.on_feedback()
             result = payload["result"]
             if result["status"] == "completed":
                 score = self.format_validation(result["objective"])
@@ -102,7 +116,8 @@ def run_timed_search(executor, space: SearchSpace, *, budget_s: float, trials: i
                      gp_kernel: str = DEFAULT_GP_KERNEL, profiling: Profiling = None,
                      pruner: str | MedianPruner = "none", record_progress: bool = False,
                      critic: TrialCritic | bool = False, trigger: ExperimentEvent | None = None,
-                     expert_reports: Mapping[str, str | Path] | None = None) -> int:
+                     expert_reports: Mapping[str, str | Path] | None = None,
+                     resume_report: Path | None = None, checkpoint_search: bool = False) -> int:
     """执行限时搜索，记录右连续阶梯曲线并独立重训获胜配置。"""
     if not isfinite(budget_s) or budget_s <= 0:
         raise ValueError("--budget-minutes 必须是正数")
@@ -112,6 +127,15 @@ def run_timed_search(executor, space: SearchSpace, *, budget_s: float, trials: i
     if strategy == "beyesian":
         _validate_gp_kernel(gp_kernel)
     policy = resolve_pruner(pruner)
+    previous = None
+    if resume_report is not None:
+        if trigger is not None:
+            raise ValueError("resuming a timed search does not accept a new trigger")
+        previous = _load_resume_report(resume_report, protocol, strategy, seed, gp_kernel,
+                                       budget_s, trials, policy)
+        if (bool(critic) != ("critic" in previous) or bool(expert_reports) != ("experts" in previous)
+                or "trigger" in previous):
+            raise ValueError("the verification and expert workflow must match the saved search")
     if critic is True:
         critic = TrialCritic(protocol)
     max_epochs = pruning_epochs(executor) if record_progress or policy is not None or critic else None
@@ -135,6 +159,7 @@ def run_timed_search(executor, space: SearchSpace, *, budget_s: float, trials: i
             format_epoch_validation=format_epoch_validation, format_test=format_test,
             strategy=strategy, gp_kernel=gp_kernel, search_method=search_method, profile=profile,
             pruner=policy, max_epochs=max_epochs, critic=critic, trigger=trigger, expert_reports=expert_reports,
+            previous=previous, resume_report=resume_report, checkpoint_search=checkpoint_search,
         )
     if owned:
         report["profiling"] = profile_reference(profile, completed=True)
@@ -143,15 +168,36 @@ def run_timed_search(executor, space: SearchSpace, *, budget_s: float, trials: i
 
 
 def _write_report(path: Path, report: dict) -> None:
-    path.write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8")
+    with atomic_path(path) as temp:
+        temp.write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8")
+
+
+def _load_resume_report(path, protocol, strategy, seed, gp_kernel, budget_s, trials, pruner):
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    previous_protocol = {k: v for k, v in saved["protocol"].items() if k != "matplotlib"}
+    expected_budget = saved["search"]
+    if (saved["strategy"] != strategy or saved["seed"] != seed
+            or (strategy == "beyesian" and saved.get("gp_kernel") != gp_kernel)
+            or expected_budget["budget_s"] != budget_s or expected_budget["max_trials"] != trials
+            or saved.get("pruner", {"name": "none"}) != (pruner.to_dict() if pruner else {"name": "none"})
+            or previous_protocol != json.loads(json.dumps(protocol))):
+        raise ValueError(f"saved search settings differ from the current run: {path}")
+    if saved.get("outer_test", {}).get("status") == "completed":
+        raise ValueError(f"the saved search already completed final training: {path}")
+    elapsed = expected_budget["elapsed_s"]
+    if not isfinite(elapsed) or elapsed < 0:
+        raise ValueError(f"invalid saved search time: {path}")
+    return saved
 
 
 def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protocol, matplotlib_version,
                       plot_ylabel, format_validation, format_epoch_validation, format_test,
-                      strategy, gp_kernel, search_method, profile, pruner, max_epochs, critic, trigger, expert_reports):
+                      strategy, gp_kernel, search_method, profile, pruner, max_epochs, critic, trigger, expert_reports,
+                      previous, resume_report, checkpoint_search):
     interrupted = fatal_error = False
     with (output / "events.jsonl").open("w", encoding="utf-8") as stream:
-        start = time.perf_counter()
+        elapsed_before = previous["search"]["elapsed_s"] if previous else 0.0
+        start = time.perf_counter() - elapsed_before
         deadline = start + budget_s
         logger = _ConsoleLogger(stream, start, budget_s, format_validation)
         on_epoch = _show_epoch("搜索", start, format_epoch_validation, deadline, profile=profile)
@@ -202,6 +248,36 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
             pruner=pruner if pruner is not None else "none", gp_kernel=gp_kernel,
             record_progress=max_epochs is not None, expert_advisor=advisor,
         )
+        if previous is not None:
+            retained = len(previous["trials"])
+            proposals = {}
+            if advisor is not None:
+                previous_experts = previous["experts"]
+                for application in previous_experts.get("applications", ()):
+                    proposals.setdefault(application["trial_id"], application["proposed"])
+                advisor.restore_summary(previous_experts, retained)
+            agent.restore_trials(previous["trials"], proposals=proposals)
+            if verification is not None:
+                verification.restore(previous["critic"], retained)
+            logger.restore_events(previous["events"], retained)
+            logger.emit("resume", retained_trials=retained, source=str(resume_report))
+            print(f"恢复 {retained} 组试验结果 | 之前已用 {elapsed_before:.1f}s | 从试验 {retained + 1} 开始",
+                  flush=True)
+
+        def save_progress():
+            state = agent.result().to_dict()
+            state.update(strategy=strategy, protocol=protocol, gp_kernel=gp_kernel,
+                         search={"budget_s": budget_s, "max_trials": trials,
+                                 "elapsed_s": time.perf_counter() - start})
+            if verification is not None:
+                state["critic"] = verification.summary()
+            if trigger is not None:
+                state["trigger"] = trigger.to_dict()
+            _write_report(output / "resume_state.json", state)
+
+        if previous is not None or checkpoint_search:
+            logger.on_feedback = save_progress
+            save_progress()
         try:
             search = agent.run(should_stop=lambda: time.perf_counter() >= deadline or fatal_error, trigger=trigger)
         except KeyboardInterrupt:
@@ -236,6 +312,9 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
     }
     if strategy == "beyesian":
         report["gp_kernel"] = gp_kernel
+    if previous is not None:
+        report["resume"] = {"source": str(resume_report), "retained_trials": len(previous["trials"]),
+                            "previous_search_elapsed_s": elapsed_before}
     if trigger is not None:
         report["trigger"] = trigger.to_dict()
     if verification is not None:

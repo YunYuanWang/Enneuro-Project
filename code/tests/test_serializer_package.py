@@ -56,6 +56,30 @@ def test_replace_saved_sequential_head_for_transfer(tmp_path):
     np.testing.assert_array_equal(restored(x).data, model(x).data)
 
 
+def test_frozen_backbone_keeps_batchnorm_statistics_when_head_trains(tmp_path):
+    from eneuro.base import Config, functions as F
+    from eneuro.nn.loss import meanSquaredError
+    from eneuro.nn.module import BatchNorm, FrozenBackbone
+
+    model = Sequential(FrozenBackbone(BatchNorm(3)), F.flatten, Linear(1, in_size=12))
+    path = tmp_path / "transfer.npz"
+    Serializer.save(model, path)
+    restored = Serializer.load_model(path)
+    backbone = restored.l0.backbone
+    before = [p.data.copy() for p in backbone.params()]
+    head = restored.l2.W.data.copy()
+    with Config.using_config("train", True):
+        x = Tensor(np.full((2, 3, 2, 2), 2, dtype=np.float32))
+        meanSquaredError(restored(x), Tensor(np.zeros((2, 1), dtype=np.float32))).backward()
+        SGD(restored.params(), lr=0.1).step()
+        assert Config.train
+    for param, value in zip(backbone.params(), before, strict=True):
+        assert not param.requires_grad
+        assert param.grad is None
+        np.testing.assert_array_equal(param.data, value)
+    assert not np.array_equal(restored.l2.W.data, head)
+
+
 def test_custom_forward_factory_and_partial_transfer(tmp_path):
     class MyModel(Module):
         def __init__(self, classes=2):

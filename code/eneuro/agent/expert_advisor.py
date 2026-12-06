@@ -29,7 +29,11 @@ def _relevant_experts(context: str) -> set[str]:
 
 
 def _comparison_key(protocol: Mapping[str, Any]) -> str:
-    conditions = {key: value for key, value in protocol.items() if key != "matplotlib"}
+    # The candidate is re-evaluated on the same inner protocol. Refit settings
+    # and the physical UUID do not change which inner evaluation it represents.
+    excluded = {"matplotlib", "device_uuid", "refit_epochs", "refit_validate_every", "refit_lr_patience",
+                "refit_early_stop_patience"}
+    conditions = {key: value for key, value in protocol.items() if key not in excluded}
     return json.dumps(conditions, sort_keys=True, allow_nan=False)
 
 
@@ -119,8 +123,11 @@ class ExpertAdvisor:
             fraction = findings.get("latest_gpu_memory_fraction", findings.get("gpu_memory_fraction"))
             device_id = self.protocol.get("device_id")
             device_name = self.protocol.get("device")
+            device_uuid = self.protocol.get("device_uuid")
+            same_device = (findings.get("device_uuid") == device_uuid if device_uuid
+                           else type(device_id) is int and findings.get("device_id") == device_id)
             if (type(fraction) in (int, float) and 0.9 <= fraction <= 1.0
-                    and type(device_id) is int and findings.get("device_id") == device_id
+                    and same_device
                     and isinstance(device_name, str) and isinstance(findings.get("device_name"), str)
                     and device_name.casefold() == findings["device_name"].casefold()):
                 self._gpu_memory_fraction = fraction
@@ -180,3 +187,9 @@ class ExpertAdvisor:
     def summary(self) -> dict[str, Any]:
         return {"consultations": list(self._consultations), "applications": list(self._applications),
                 "follow_up_experiments": dict(self._follow_ups)}
+
+    def restore_summary(self, summary: dict, completed_trials: int) -> None:
+        self._consultations.extend(summary.get("consultations", ()))
+        self._applications.extend(application for application in summary.get("applications", ())
+                                  if application["trial_id"] < completed_trials)
+        self._follow_ups.update(summary.get("follow_up_experiments", {}))

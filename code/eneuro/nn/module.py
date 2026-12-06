@@ -321,6 +321,20 @@ class Deconv2d(Layer):
 
 from ..base import Config
 
+class FrozenBackbone(Layer):
+    """Run a frozen feature extractor without gradients or statistic updates."""
+
+    def __init__(self, backbone: Layer):
+        super().__init__()
+        self.backbone = backbone
+        for param in backbone.params():
+            param.requires_grad = False
+
+    def forward(self, x):
+        with Config.no_grad(), Config.test_mode():
+            return self.backbone(x)
+
+
 class BatchNorm(Layer):
     def __init__(self, num_features, num_dims=4, eps=1e-5, momentum=0.9, dtype='float32'):
         super().__init__()

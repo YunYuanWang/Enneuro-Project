@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from functools import cached_property
+from hashlib import sha256
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,6 +29,13 @@ from ._profiling import profile_span
 from .protocol import TrialResult
 
 DRIVING_TARGETS = ("steering", "throttle", "brake", "speed")
+CAR_MODEL_NAMES = {
+    "tiny": "TinySteeringRegressor", "resnet18": "ResNet18Regressor",
+    "pilotnet": "PilotNet", "paddle": "PaddleCarRegressor", "pretrained": "PretrainedRegressor",
+}
+PADDLE_IMAGE_SIZE = (200, 66)
+IMAGENET_MEAN = np.asarray([0.485, 0.456, 0.406], dtype=np.float32)[:, None, None]
+IMAGENET_STD = np.asarray([0.229, 0.224, 0.225], dtype=np.float32)[:, None, None]
 STEERING_AUGMENTATION = {
     "probability": 0.65, "horizontal_flip_probability": 0.5,
     "max_horizontal_shift_fraction": 0.06, "steering_per_width_shift": 2.0,
@@ -64,7 +72,7 @@ class _NonFiniteTrial(ValueError):
     epochs_completed: int = 0
 
 
-def preprocess_camera_image(encoded_image: bytes, image_size: tuple[int, int]) -> np.ndarray:
+def preprocess_camera_image(encoded_image: bytes, image_size: tuple[int, int], *, road_crop=False) -> np.ndarray:
     """将摄像头图像解码为模型使用的 RGB、CHW、float32 输入。"""
     if not encoded_image:
         raise ValueError("摄像头图像为空")
@@ -76,9 +84,36 @@ def preprocess_camera_image(encoded_image: bytes, image_size: tuple[int, int]) -
     image = cv2.imdecode(np.frombuffer(encoded_image, dtype=np.uint8), cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError("OpenCV 无法解码摄像头图像")
+    if road_crop:
+        # Reference crop is 60:135 on 160-pixel simulator frames.
+        height = image.shape[0]
+        image = image[height * 60 // 160:max(height * 135 // 160, height * 60 // 160 + 1)]
     image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
     image = cv2.resize(image, image_size, interpolation=cv2.INTER_AREA)
     return np.asarray(image, dtype=np.float32).transpose(2, 0, 1) / 255.0
+
+
+def _paddle_yuv(image: np.ndarray) -> np.ndarray:
+    import cv2
+
+    rgb = np.rint(image.transpose(1, 2, 0) * 255).astype(np.uint8)
+    yuv = cv2.cvtColor(rgb, cv2.COLOR_RGB2YUV)
+    return np.ascontiguousarray(yuv.transpose(2, 0, 1), dtype=np.float32) / 127.5 - 1.0
+
+
+def preprocess_paddle_camera_image(encoded_image: bytes, image_size: tuple[int, int]) -> np.ndarray:
+    return _paddle_yuv(preprocess_camera_image(encoded_image, image_size, road_crop=True))
+
+
+def preprocess_imagenet_camera_image(encoded_image: bytes, image_size: tuple[int, int]) -> np.ndarray:
+    image = preprocess_camera_image(encoded_image, image_size)
+    return (image - IMAGENET_MEAN) / IMAGENET_STD
+
+
+CAMERA_PREPROCESSORS = {
+    "rgb": preprocess_camera_image, "paddle_yuv": preprocess_paddle_camera_image,
+    "imagenet_rgb": preprocess_imagenet_camera_image,
+}
 
 
 def _check_deadline(deadline: float | None) -> None:
@@ -117,13 +152,16 @@ class SteeringDataset:
     def __init__(self, rows: Sequence[dict[str, Any]],
                  indices: Sequence[int], image_size: tuple[int, int] = (64, 32), *,
                  targets: np.ndarray | None = None, augmentation_seed: int | None = None,
-                 steering_scale: float = 1.0):
+                 steering_scale: float = 1.0, paddle_preprocessing: bool = False,
+                 imagenet_normalization: bool = False):
         self.rows = rows
         self.indices = list(indices)
         self.image_size = (int(image_size[0]), int(image_size[1]))
         self.targets = targets
         self.rng = np.random.default_rng(augmentation_seed) if augmentation_seed is not None else None
         self.steering_scale = steering_scale
+        self.paddle_preprocessing = paddle_preprocessing
+        self.imagenet_normalization = imagenet_normalization
 
     def __len__(self) -> int:
         return len(self.indices)
@@ -136,7 +174,8 @@ class SteeringDataset:
         # 先由 Python 读取文件字节，再由 OpenCV 解码，兼容 Windows 中文路径。
         path = row["image_path"]
         try:
-            image = preprocess_camera_image(path.read_bytes(), self.image_size)
+            image_options = {"road_crop": True} if self.paddle_preprocessing else {}
+            image = preprocess_camera_image(path.read_bytes(), self.image_size, **image_options)
         except ValueError as exc:
             raise ValueError(f"OpenCV 无法解码图像：{path}") from exc
         target = (self.targets[source] if self.targets is not None
@@ -145,6 +184,10 @@ class SteeringDataset:
             image, steering = _augment_steering_image(image, row["steering"], self.rng)
             target = target.copy()
             target[0] += (steering - row["steering"]) / self.steering_scale
+        if self.paddle_preprocessing:
+            image = _paddle_yuv(image)
+        if self.imagenet_normalization:
+            image = (image - IMAGENET_MEAN) / IMAGENET_STD
         return Tensor(image), Tensor(target)
 
 
@@ -258,6 +301,19 @@ class TinySteeringRegressor:
         return _Model()
 
 
+def _pilotnet(out_features: int):
+    from eneuro.base import functions as F
+    from eneuro.nn import Conv2d, Linear, Sequential
+
+    return Sequential(
+        Conv2d(16, 5, stride=2, pad=2, in_channels=3), F.relu,
+        Conv2d(24, 5, stride=2, pad=2), F.relu,
+        Conv2d(32, 3, stride=2, pad=1), F.relu,
+        Conv2d(48, 3, stride=2, pad=1), F.relu,
+        F.flatten, Linear(64), F.relu, Linear(out_features),
+    )
+
+
 class CarBehavioralCloningExecutor:
     """在本地车辆数据上执行一次 EnNeuro 回归 trial。
 
@@ -275,21 +331,54 @@ class CarBehavioralCloningExecutor:
                  train_ratio: float = 0.8, val_ratio: float = 0.1, model: str = "tiny",
                  on_batch: Callable[[dict[str, Any]], None] | None = None,
                  select_center_steering: bool = False, augment: bool = False,
-                 turn_weight: float = 1.0, turn_threshold: float = 0.1, refit_validate_every: int = 0):
+                 turn_weight: float = 1.0, turn_threshold: float = 0.1, refit_validate_every: int = 0,
+                 export_npz: bool = False, steering_only: bool = False,
+                 refit_lr_patience: int = 0, refit_early_stop_patience: int = 0,
+                 init_model: str | Path | None = None, train_stride: int = 1):
         if train_ratio <= 0 or val_ratio <= 0 or train_ratio + val_ratio >= 1:
             raise ValueError("train_ratio and val_ratio must leave a test split")
-        if model not in {"tiny", "resnet18"}:
-            raise ValueError("model must be tiny or resnet18")
-        if select_center_steering and (model != "resnet18" or "center" not in cameras):
-            raise ValueError("center steering selection requires resnet18 and the center camera")
+        if model not in CAR_MODEL_NAMES:
+            raise ValueError(f"model must be one of {', '.join(CAR_MODEL_NAMES)}")
+        if (model == "pretrained") != (init_model is not None):
+            raise ValueError("the pretrained model requires an EnNeuro initialization package")
+        if train_stride < 1:
+            raise ValueError("train_stride must be positive")
+        if model == "paddle" and tuple(image_size) != PADDLE_IMAGE_SIZE:
+            raise ValueError("the Paddle model requires 200x66 images")
+        if select_center_steering and (model == "tiny" or "center" not in cameras):
+            raise ValueError("center steering selection requires a convolutional model and the center camera")
         if not isfinite(turn_weight) or turn_weight < 1 or not 0 < turn_threshold <= 1:
             raise ValueError("turn_weight must be finite and >= 1; turn_threshold must be in (0, 1]")
         if turn_weight != 1 and not select_center_steering:
             raise ValueError("turn weighting requires center steering selection")
-        if refit_validate_every < 0:
-            raise ValueError("refit_validate_every must be nonnegative")
+        if min(refit_validate_every, refit_lr_patience, refit_early_stop_patience) < 0:
+            raise ValueError("refit validation interval and patience must be nonnegative")
+        if not refit_validate_every and (refit_lr_patience or refit_early_stop_patience):
+            raise ValueError("refit scheduling requires periodic validation")
+        if model == "tiny" and (export_npz or steering_only):
+            raise ValueError("NPZ export and normalized steering-only training require a convolutional model")
         self.model = model
-        self.target_names = DRIVING_TARGETS if model == "resnet18" else ("steering",)
+        self.model_name = CAR_MODEL_NAMES[model]
+        steering_only = steering_only or model == "paddle"
+        self.target_names = ("steering",) if model == "tiny" or steering_only else DRIVING_TARGETS
+        self.steering_only = steering_only
+        self.preprocessing = "paddle_yuv" if model == "paddle" else "rgb"
+        self.init_model = None
+        self.train_stride = train_stride
+        if init_model is not None:
+            from eneuro.utils.model_archive import read_manifest
+
+            self.init_model = Path(init_model).resolve(strict=True)
+            if self.init_model.suffix.lower() != ".npz":
+                raise ValueError("initialization package must be an EnNeuro .npz file")
+            config = read_manifest(self.init_model)["model_config"]
+            if (not config or tuple(config.get("target_names", ())) != self.target_names
+                    or tuple(config.get("image_size", ())) != tuple(image_size)):
+                raise ValueError("initialization package must match the configured targets and input size")
+            self.preprocessing = config.get("preprocessing", "rgb")
+            if self.preprocessing not in CAMERA_PREPROCESSORS:
+                raise ValueError(f"unknown preprocessing: {self.preprocessing}")
+            self.model_name = config.get("backbone_name", self.model_name)
         self.data_dir = Path(data_dir).resolve()
         self.epochs = int(epochs)
         self.refit_epochs = self.epochs if refit_epochs is None else int(refit_epochs)
@@ -311,6 +400,9 @@ class CarBehavioralCloningExecutor:
         self.turn_weight = turn_weight
         self.turn_threshold = turn_threshold
         self.refit_validate_every = refit_validate_every
+        self.refit_lr_patience = refit_lr_patience
+        self.refit_early_stop_patience = refit_early_stop_patience
+        self.export_npz = export_npz
 
     @property
     def selection_metric(self) -> str:
@@ -353,7 +445,7 @@ class CarBehavioralCloningExecutor:
         rows = read_steering_rows(self.data_dir, camera=self.cameras,
                                   max_samples=self.max_samples,
                                   camera_correction=self.camera_correction,
-                                  include_telemetry=self.model == "resnet18")
+                                  include_telemetry=self.model != "tiny")
         groups = sorted({row["group"] for row in rows})
         n_groups = len(groups)
         if n_groups < 3:
@@ -363,7 +455,7 @@ class CarBehavioralCloningExecutor:
                       n_groups - 1)
         test_groups = set(groups[val_end:])
         validation_start = train_end
-        if self.model == "resnet18":
+        if self.model != "tiny":
             brake_groups = {row["group"] for row in rows
                             if row["group"] not in test_groups and row["targets"][2] > 0}
             validation_start = _validation_start(groups[:val_end], val_end - train_end, brake_groups)
@@ -375,6 +467,24 @@ class CarBehavioralCloningExecutor:
             split.append(i)
         return rows, train, val, test
 
+    @cached_property
+    def _training_indices(self):
+        rows, train, _, _ = self._splits
+        if self.train_stride == 1:
+            return train
+        groups = set(sorted({rows[i]["group"] for i in train})[::self.train_stride])
+        return [i for i in train if rows[i]["group"] in groups]
+
+    @cached_property
+    def initialization(self):
+        if self.init_model is None:
+            return None
+        digest = sha256()
+        with self.init_model.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return {"file": self.init_model.name, "sha256": digest.hexdigest()}
+
     def split_metadata(self) -> dict[str, Any]:
         rows, train, val, test = self._splits
         splits = {}
@@ -382,9 +492,12 @@ class CarBehavioralCloningExecutor:
             groups = sorted({rows[i]["group"] for i in indices})
             info = {"images": len(indices), "driving_rows": len(groups),
                     "first_csv_row_index": groups[0], "last_csv_row_index": groups[-1]}
+            if name == "train" and self.train_stride > 1:
+                info.update(sampled_images=len(self._training_indices),
+                            sampled_driving_rows=len({rows[i]["group"] for i in self._training_indices}))
             if self.select_center_steering and name != "train":
                 info["evaluated_images"] = sum(rows[i]["camera"] == "center" for i in indices)
-            if self.model == "resnet18":
+            if self.model != "tiny":
                 ranges = [[groups[0], groups[0]]]
                 for group in groups[1:]:
                     if group == ranges[-1][1] + 1:
@@ -398,10 +511,11 @@ class CarBehavioralCloningExecutor:
 
     @cached_property
     def _normalized_targets(self):
-        if len(self.target_names) == 1:
+        if len(self.target_names) == 1 and not self.steering_only:
             return None, None
-        rows, train, _, _ = self._splits
-        targets = np.asarray([row["targets"] for row in rows], dtype=np.float32)
+        rows = self._splits[0]
+        train = self._training_indices
+        targets = np.asarray([row["targets"][:len(self.target_names)] for row in rows], dtype=np.float32)
         # 统计量只从内层训练样本拟合。固定同一坐标系用于所有候选和最终重训。
         mean = targets[train].mean(axis=0, dtype=np.float64).astype(np.float32)
         scale = targets[train].std(axis=0, dtype=np.float64).astype(np.float32)
@@ -417,14 +531,17 @@ class CarBehavioralCloningExecutor:
         """报告执行器实际使用的划分、回归口径与训练设置。"""
         return {
             "data": str(self.data_dir), "splits": self.split_metadata(),
-            "model": "ResNet18Regressor" if self.model == "resnet18" else "TinySteeringRegressor",
-            "device": self.device if self.device == "cpu" else self.device_name,
-            "device_id": self.device_id, "backend": self.backend, "image_size": list(self.image_size),
+            "model": self.model_name, "device": self.device_name,
+            "device_id": self.device_id, "backend": "numpy" if self.device == "cpu" else self.backend,
+            "image_size": list(self.image_size),
             "epochs": self.epochs, "refit_epochs": self.refit_epochs, "training_seed": self.seed,
             "max_samples": self.max_samples, "cameras": list(self.cameras),
             "camera_correction": self.camera_correction,
-            "objective": "val_mse", "test_metric": "test_mse",
+            "objective": f"val_{self.selection_metric}", "test_metric": f"test_{self.selection_metric}",
             "target_names": list(self.target_names), "target_normalization": self.target_normalization(),
+            **({"initialization": self.initialization, "preprocessing": self.preprocessing}
+               if self.init_model is not None else {}),
+            **({"train_stride": self.train_stride} if self.train_stride > 1 else {}),
         }
 
     def execute(self, config: Mapping[str, Any], *, deadline: float | None = None,
@@ -434,10 +551,10 @@ class CarBehavioralCloningExecutor:
         """执行车辆回归试验，超时或发散的结果不参与排名。"""
         try:
             _check_deadline(deadline)
-            _, train, val, _ = self._splits
+            val = self._splits[2]
             with self._device_scope():
                 metrics = self._fit_and_score(
-                    config, train, val, "val", epochs=self.epochs, deadline=deadline, on_epoch=on_epoch,
+                    config, self._training_indices, val, "val", epochs=self.epochs, deadline=deadline, on_epoch=on_epoch,
                     report_progress=report_progress, checkpoint=checkpoint,
                 )
             if metrics["epochs_completed"] < self.epochs:
@@ -468,7 +585,8 @@ class CarBehavioralCloningExecutor:
                        on_epoch: Callable[[int, float, float | None], None] | None = None,
                        checkpoint: str | Path | None = None) -> dict[str, Any]:
         """重训后在外层测试集评分。启用轮次选择时，保留内层验证集选权重。"""
-        _, train, val, test = self._splits
+        _, _, val, test = self._splits
+        train = self._training_indices
         select_epoch = self.refit_validate_every > 0
         with self._device_scope(), ExitStack() as stack:
             selected_path = checkpoint
@@ -491,7 +609,7 @@ class CarBehavioralCloningExecutor:
         from eneuro.base import Config, as_Tensor
         from eneuro.data import DataLoader
         from eneuro.nn.loss import meanSquaredError
-        from eneuro.nn.optim import Adam, MomentumSGD, SGD
+        from eneuro.nn.optim import LR_KEY, Adam, MomentumSGD, SGD
         from eneuro.train.trainer import Trainer
         from eneuro.utils.serializer import Serializer
 
@@ -502,21 +620,24 @@ class CarBehavioralCloningExecutor:
         rows = self._splits[0]
         start = time.perf_counter()
         targets, normalization = self._normalized_targets
+        image_options = {"paddle_preprocessing": self.preprocessing == "paddle_yuv",
+                         "imagenet_normalization": self.preprocessing == "imagenet_rgb"}
         train_ds = SteeringDataset(rows, train_indices, self.image_size, targets=targets,
                                    augmentation_seed=self.seed if self.augment else None,
-                                   steering_scale=normalization["steering"]["scale"] if normalization else 1.0)
+                                   steering_scale=normalization["steering"]["scale"] if normalization else 1.0,
+                                   **image_options)
 
         def evaluation_loader(indices, name):
             if self.select_center_steering:
                 indices = [i for i in indices if rows[i]["camera"] == "center"]
                 if not indices:
                     raise ValueError(f"{name} split has no center images")
-            dataset = SteeringDataset(rows, indices, self.image_size, targets=targets)
+            dataset = SteeringDataset(rows, indices, self.image_size, targets=targets, **image_options)
             weights = None
             if self.turn_weight > 1:
                 weights = np.array([self.turn_weight if abs(rows[i]["steering"]) >= self.turn_threshold else 1.0
                                     for i in indices], dtype=np.float64)
-            return DataLoader(dataset, batch_size=32 if self.model == "resnet18" else 64), indices, weights
+            return DataLoader(dataset, batch_size=32 if self.model != "tiny" else 64), indices, weights
 
         score_loader, score_indices, score_weights = evaluation_loader(score_indices, split)
         if refit_validation is not None:
@@ -524,10 +645,18 @@ class CarBehavioralCloningExecutor:
         batch_size = int(config["batch_size"])
         train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
 
-        if self.model == "resnet18":
+        if self.init_model is not None:
+            model = Serializer.load_model(self.init_model)
+        elif self.model == "resnet18":
             from eneuro.nn.resnet18_regression import ResNet18Regressor
 
             model = ResNet18Regressor(out_features=len(self.target_names))
+        elif self.model == "pilotnet":
+            model = _pilotnet(len(self.target_names))
+        elif self.model == "paddle":
+            from eneuro.nn.paddle_car import build_paddle_car
+
+            model = build_paddle_car(self.seed)
         else:
             model = TinySteeringRegressor()
         # 先用 NumPy 的固定种子初始化延迟层，训练开始前再移动参数到 CUDA。
@@ -535,11 +664,15 @@ class CarBehavioralCloningExecutor:
         with nvtx_range("automl/initialize_model"):
             sample_x, _ = train_ds[0]
             with Config.no_grad(), Config.test_mode():
-                model(as_Tensor(np.expand_dims(sample_x.data, axis=0)))
+                output = model(as_Tensor(np.expand_dims(sample_x.data, axis=0)))
+            if output.shape != (1, len(self.target_names)):
+                raise ValueError("vehicle model output must match the configured targets")
         with nvtx_range("automl/model_to_device"):
             model.to(self.device)
         params = {}
         model._flatten_params(params)
+        if self.init_model is not None and not any(param.requires_grad for param in params.values()):
+            raise ValueError("initialization package has no trainable parameters")
         if self.device in {"cuda", "gpu"}:
             import cupy as cp
 
@@ -549,7 +682,8 @@ class CarBehavioralCloningExecutor:
         optimizer_cls = {"adam": Adam, "sgd": SGD, "momentum_sgd": MomentumSGD}.get(optimizer_name)
         if optimizer_cls is None:
             raise ValueError(f"unknown optimizer: {optimizer_name}")
-        optimizer = optimizer_cls([params[name] for name in sorted(params)], lr=float(config["lr"]))
+        initial_lr = float(config["lr"])
+        optimizer = optimizer_cls([params[name] for name in sorted(params)], lr=initial_lr)
 
         def check_training_batch(metrics: dict) -> None:
             # Trainer 在回调前将损失转为 float，当前批次的 GPU 工作已同步。
@@ -588,15 +722,22 @@ class CarBehavioralCloningExecutor:
                 raise _NonFiniteTrial("车辆评估指标出现非有限值")
             return mse, mae, per_target, objective
 
-        def save_checkpoint(epoch):
+        def model_metadata():
             model_config = {"type": "TinySteeringRegressor" if self.model == "tiny" else type(model).__name__,
                             "image_size": list(self.image_size)}
-            if self.model == "resnet18":
+            if self.model != "tiny":
                 model_config.update(out_features=len(self.target_names), target_names=list(self.target_names))
             if normalization:
                 model_config["target_normalization"] = normalization
+            if self.preprocessing != "rgb":
+                model_config["preprocessing"] = self.preprocessing
+            if self.init_model is not None:
+                model_config.update(backbone_name=self.model_name, initialization=self.initialization)
+            return model_config
+
+        def save_checkpoint(epoch):
             with profile_span(profile, "automl.checkpoint"):
-                Serializer.save_checkpoint_binary(model, optimizer, epoch, checkpoint, model_config=model_config)
+                Serializer.save_checkpoint_binary(model, optimizer, epoch, checkpoint, model_config=model_metadata())
 
         epochs = max(1, epochs)
         epochs_completed = 0
@@ -604,6 +745,9 @@ class CarBehavioralCloningExecutor:
         refit_scores = []
         selected_epoch = None
         best_refit_objective = float("inf")
+        best_schedule_objective = float("inf")
+        stale_checks = lr_stale_checks = 0
+        early_stopped = False
         scores = None
         validate_each_epoch = report_progress is not None or (split == "val" and checkpoint is not None)
         try:
@@ -627,13 +771,32 @@ class CarBehavioralCloningExecutor:
                         break
                 elif refit_validation is not None and (epoch % self.refit_validate_every == 0 or epoch == epochs):
                     validation = score(refit_loader, refit_weights, "val")[3]
-                    refit_scores.append({"epoch": epoch, "objective": validation})
+                    rate = optimizer._state[LR_KEY]
+                    refit_scores.append({"epoch": epoch, "objective": validation, "lr": rate})
                     if validation < best_refit_objective:
                         best_refit_objective = validation
                         selected_epoch = epoch
                         save_checkpoint(epoch)
                     if on_epoch is not None:
                         on_epoch(epoch, train_mse, validation)
+                    if validation < best_schedule_objective - 1e-4:
+                        best_schedule_objective = validation
+                        stale_checks = lr_stale_checks = 0
+                    else:
+                        stale_checks += 1
+                        lr_stale_checks += 1
+                    if epoch < epochs and self.refit_early_stop_patience and stale_checks >= self.refit_early_stop_patience:
+                        early_stopped = True
+                        if on_epoch is not None:
+                            print(f"  [重训] 早停于第 {epoch} 轮，采用第 {selected_epoch} 轮权重", flush=True)
+                        break
+                    if (epoch < epochs and self.refit_lr_patience and lr_stale_checks >= self.refit_lr_patience
+                            and rate > initial_lr * 0.05):
+                        new_rate = max(rate * 0.5, initial_lr * 0.05)
+                        optimizer._state[LR_KEY] = new_rate
+                        lr_stale_checks = 0
+                        if on_epoch is not None:
+                            print(f"  [重训] 第 {epoch} 轮验证后学习率 {rate:.4g} → {new_rate:.4g}", flush=True)
                 elif on_epoch is not None and (split == "test" or epoch < epochs):
                     on_epoch(epoch, train_mse, None)
             if selected_epoch is not None:
@@ -674,11 +837,19 @@ class CarBehavioralCloningExecutor:
                 metrics[f"{split}_turn_samples"] = int((score_weights > 1).sum())
         if selected_epoch is not None:
             metrics.update(selected_epoch=selected_epoch, refit_validation_curve=refit_scores,
-                           refit_validation_metric=f"val_{self.selection_metric}")
+                           refit_validation_metric=f"val_{self.selection_metric}", refit_early_stopped=early_stopped)
         if checkpoint is not None:
             if selected_epoch is None:
                 save_checkpoint(epochs_completed)
             metrics["checkpoint"] = str(checkpoint)
+            if split == "test" and self.export_npz:
+                from eneuro.utils.architecture import describe_model
+
+                package = Path(checkpoint).with_name("best_model.npz")
+                config = {**describe_model(model), **model_metadata(), "epoch": selected_epoch or epochs_completed}
+                with profile_span(profile, "automl.model_export"):
+                    Serializer.save(model, package, model_config=config)
+                metrics["model_export"] = str(package)
         return metrics
 
     @staticmethod
