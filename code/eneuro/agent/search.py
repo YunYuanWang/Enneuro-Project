@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from itertools import count
@@ -207,6 +207,20 @@ class _SequentialSearch:
         if self.expert_advisor is not None:
             self.expert_advisor.after_trial(tid, result)
 
+    def restore_trials(self, trials: Sequence[dict[str, Any]], *, proposals: Mapping[int, dict] | None = None) -> None:
+        """Replay prior decisions to restore the RNG, results and deduplication state."""
+        if self.trials or self._current_trial != -1:
+            raise ValueError("search history requires a fresh agent")
+        proposals = proposals or {}
+        for index, trial in enumerate(trials):
+            config = trial["config"]
+            original = proposals.get(index, config)
+            if trial["trial_id"] != index or self._config_key(self._next_config()) != self._config_key(original):
+                raise ValueError(f"saved trial {index + 1} does not match the search configuration")
+            self._seen_configs.add(self._config_key(config))
+            self.trials.append(trial)
+            self._current_config, self._current_trial = dict(config), index
+
     def run(self, *, should_stop: Callable[[], bool] | None = None,
             trigger: ExperimentEvent | None = None) -> SearchResult:
         """执行闭环，直到达到试验数上限或外部停止条件。
@@ -216,7 +230,8 @@ class _SequentialSearch:
         """
         if self.n_trials is None and should_stop is None:
             raise ValueError("unbounded trial count requires a stop condition")
-        trial_ids = count() if self.n_trials is None else range(self.n_trials)
+        start_trial = self._current_trial + 1
+        trial_ids = count(start_trial) if self.n_trials is None else range(start_trial, self.n_trials)
         with self._profile_scope() as profile, nvtx_range("automl/search_loop"):
             self._profile_report = profile_reference(profile, completed=False) if profile is not None else None
             if self.expert_advisor is not None:

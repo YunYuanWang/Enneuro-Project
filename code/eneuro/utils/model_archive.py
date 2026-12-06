@@ -51,22 +51,33 @@ def save_archive(model, path, config=None, model_id=None):
         np.savez(handle, **arrays)
 
 
+def _read_manifest(archive):
+    if "__manifest__" not in archive.files:
+        raise ValueError("Expected an EnNeuro model package with a __manifest__ entry")
+    header = archive["__manifest__"]
+    if header.dtype != np.uint8 or header.ndim != 1:
+        raise ValueError("Invalid model manifest encoding")
+    manifest = json.loads(header.tobytes().decode("utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("format") != "eneuro.model.v1":
+        raise ValueError("Unsupported EnNeuro model package version")
+    for field in ("uninitialized", "frozen"):
+        paths = manifest.get(field)
+        if (not isinstance(paths, list) or any(not isinstance(k, str) for k in paths)
+                or len(set(paths)) != len(paths)):
+            raise ValueError(f"Invalid {field} parameter paths in model manifest")
+    return manifest
+
+
+def read_manifest(path):
+    """Read model metadata without materializing the weights."""
+    with np.load(path, allow_pickle=False) as archive:
+        return _read_manifest(archive)
+
+
 def read_archive(path):
     """Materialize each array exactly once and close the ZIP before returning."""
     with np.load(path, allow_pickle=False) as archive:
-        if "__manifest__" not in archive.files:
-            raise ValueError("Expected an EnNeuro model package with a __manifest__ entry")
-        header = archive["__manifest__"]
-        if header.dtype != np.uint8 or header.ndim != 1:
-            raise ValueError("Invalid model manifest encoding")
-        manifest = json.loads(header.tobytes().decode("utf-8"))
-        if not isinstance(manifest, dict) or manifest.get("format") != "eneuro.model.v1":
-            raise ValueError("Unsupported EnNeuro model package version")
-        for field in ("uninitialized", "frozen"):
-            paths = manifest.get(field)
-            if (not isinstance(paths, list) or any(not isinstance(k, str) for k in paths)
-                    or len(set(paths)) != len(paths)):
-                raise ValueError(f"Invalid {field} parameter paths in model manifest")
+        manifest = _read_manifest(archive)
         if len(archive.files) != len(set(archive.files)):
             raise ValueError("Duplicate entries in model package")
         values = {}

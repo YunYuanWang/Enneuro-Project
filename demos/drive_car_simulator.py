@@ -67,7 +67,7 @@ def build_driver_sequence(config: dict):
 class DriverModel:
     def __init__(self, checkpoint: Path, *, device: str = "cpu"):
         sys.path.insert(0, str(ROOT / "code"))
-        from eneuro.agent.car_executor import preprocess_camera_image
+        from eneuro.agent.car_executor import CAMERA_PREPROCESSORS
         from eneuro.base import Config, Tensor
         from eneuro.nn.resnet18_regression import ResNet18Regressor
         from eneuro.utils.model_archive import read_archive

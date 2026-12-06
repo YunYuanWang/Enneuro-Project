@@ -98,6 +98,87 @@ def test_timed_search_profiles_refit_with_trial_session(tmp_path):
     assert profile["timings"]["automl.refit"]["wall_ms"]["count"] == 1
 
 
+def test_timed_search_resume_reuses_results_and_restarts_the_unfinished_trial(tmp_path):
+    class Executor:
+        def __init__(self, interrupt=False):
+            self.interrupt = interrupt
+            self.configs = []
+
+        def execute(self, config, *, deadline, on_epoch):
+            self.configs.append(config)
+            if self.interrupt and len(self.configs) == 2:
+                raise KeyboardInterrupt
+            return SyntheticObjectiveExecutor().execute(config)
+
+        def evaluate_final(self, config, *, on_epoch, checkpoint):
+            return {"test_score": 0.2}
+
+    settings = dict(budget_s=10, trials=3, seed=42, protocol={"task": "test"},
+                    plot_ylabel="Objective", format_validation=str, format_epoch_validation=str, format_test=str,
+                    strategy="beyesian")
+    interrupted = Executor(interrupt=True)
+    first = tmp_path / "first"
+    assert run_timed_search(interrupted, SearchSpace(), output=first, **settings) == 130
+
+    resumed = Executor()
+    second = tmp_path / "second"
+    source = first / "report.json"
+    assert run_timed_search(resumed, SearchSpace(), output=second, resume_report=source, **settings) == 0
+    previous = json.loads(source.read_text(encoding="utf-8"))
+    report = json.loads((second / "report.json").read_text(encoding="utf-8"))
+    snapshot = json.loads((second / "resume_state.json").read_text(encoding="utf-8"))
+    assert len(resumed.configs) == 2 and resumed.configs[0] == interrupted.configs[1]
+    assert report["trials"][0] == previous["trials"][0]
+    assert snapshot["trials"] == report["trials"]
+    assert report["resume"]["previous_search_elapsed_s"] == previous["search"]["elapsed_s"]
+    assert [e["trial_id"] for e in report["events"] if e["event"] == "decide"] == [0, 1, 2]
+
+
+def test_timed_search_resumes_critic_and_expert_history(tmp_path):
+    from eneuro.agent.protocol import TrialResult
+
+    class Executor:
+        epochs = 1
+
+        def __init__(self, interrupt=False):
+            self.interrupt = interrupt
+            self.configs = []
+
+        def execute_with_progress(self, config, report_progress, *, deadline, on_epoch, checkpoint):
+            self.configs.append(config)
+            if self.interrupt and len(self.configs) == 3:
+                raise KeyboardInterrupt
+            objective = config["lr"]
+            on_epoch(1, 1.0, objective)
+            report_progress(1, objective)
+            checkpoint.write_bytes(b"candidate")
+            return TrialResult(objective, {"epochs_completed": 1})
+
+        def evaluate_final(self, config, *, on_epoch, checkpoint):
+            return {"test_score": 0.2}
+
+    protocol = {"data": "fixture", "objective": "val_loss", "refit_epochs": 6}
+    candidate = {"lr": 0.01, "batch_size": 16, "optimizer": "adam"}
+    benchmark = tmp_path / "benchmark.json"
+    benchmark.write_text(json.dumps({
+        "protocol": {**protocol, "refit_epochs": 3},
+        "trials": [{"config": candidate, "result": {"status": "completed", "objective": 0.01}}],
+    }), encoding="utf-8")
+    settings = dict(budget_s=10, trials=2, seed=42, protocol=protocol,
+                    plot_ylabel="Objective", format_validation=str, format_epoch_validation=str, format_test=str,
+                    strategy="beyesian", critic=True, expert_reports={"benchmark": benchmark})
+    initial, resumed = Executor(interrupt=True), Executor()
+    first, second = tmp_path / "first", tmp_path / "second"
+    assert run_timed_search(initial, SearchSpace(), output=first, **settings) == 130
+    assert initial.configs[:2] == [candidate, candidate]
+    assert run_timed_search(resumed, SearchSpace(), output=second, resume_report=first / "report.json", **settings) == 0
+    report = json.loads((second / "report.json").read_text(encoding="utf-8"))
+    assert resumed.configs == [initial.configs[2], initial.configs[2]]
+    assert report["critic"]["replay_completed_epochs"] == 2
+    assert report["critic"]["active"]["trial_id"] == 1
+    assert len(report["experts"]["applications"]) == 1
+
+
 def test_search_space_samples_log_scale_and_discrete_values():
     """确认学习率按 log10 均匀采样，其他超参保持离散取值。"""
     space = SearchSpace(lr=(1e-4, 1e-1), batch_size=(8, 32), optimizer=("sgd", "adam"))
@@ -246,6 +327,31 @@ def test_car_augmentation_flips_and_shifts_the_raw_steering_label(tmp_path, monk
     assert image.data[0, 4, 8] > original[0, 4, ::-1][8]
 
 
+def test_paddle_reference_preprocessing_matches_training_and_inference(tmp_path):
+    cv2 = pytest.importorskip("cv2")
+    from eneuro.agent.car_executor import PADDLE_IMAGE_SIZE, preprocess_paddle_camera_image
+
+    rng = np.random.default_rng(8)
+    bgr = rng.integers(0, 256, (160, 320, 3), dtype=np.uint8)
+    _, encoded = cv2.imencode(".png", bgr)
+    image_path = tmp_path / "center.png"
+    image_path.write_bytes(encoded.tobytes())
+
+    resized = cv2.resize(bgr[60:-25], (200, 66), interpolation=cv2.INTER_AREA)
+    yuv = cv2.cvtColor(resized, cv2.COLOR_BGR2YUV)
+    expected = yuv.transpose(2, 0, 1).astype(np.float32) / 127.5 - 1.0
+    dataset = SteeringDataset(
+        [{"image_path": image_path, "steering": 0.25}], [0], PADDLE_IMAGE_SIZE,
+        paddle_preprocessing=True,
+    )
+    train_input, target = dataset[0]
+    inference_input = preprocess_paddle_camera_image(encoded.tobytes(), PADDLE_IMAGE_SIZE)
+
+    np.testing.assert_array_equal(inference_input, expected)
+    np.testing.assert_array_equal(train_input.data, inference_input)
+    np.testing.assert_array_equal(target.data, [0.25])
+
+
 def test_car_weighted_steering_mse_uses_raw_units_across_batches():
     from eneuro.base import Config, Tensor
     from eneuro.data import DataLoader
@@ -294,6 +400,38 @@ def test_car_search_reports_weighted_scores_and_preserves_best_refit_epoch(tmp_p
     assert test_scores["test_steering_weighted_mse"] == 0.5
     with checkpoint.open("rb") as handle:
         assert pickle.load(handle)["epoch"] == 1
+
+
+def test_pilotnet_refit_reduces_learning_rate_stops_early_and_exports(tmp_path, monkeypatch):
+    from eneuro.base import Tensor
+    from eneuro.utils.model_archive import read_manifest
+    from eneuro.utils.serializer import Serializer
+
+    images = tmp_path / "IMG"
+    images.mkdir()
+    lines = ["center,steering,throttle,brake,speed"]
+    for i in range(4):
+        (images / f"{i}.jpg").touch()
+        lines.append(f"IMG/{i}.jpg,0.2,0.8,0,10")
+    (tmp_path / "driving_log.csv").write_text("\n".join(lines), encoding="utf-8")
+    frame = np.zeros((3, 32, 32), dtype=np.float32)
+    monkeypatch.setattr("eneuro.agent.car_executor.preprocess_camera_image", lambda *args: frame)
+    executor = CarBehavioralCloningExecutor(
+        tmp_path, model="pilotnet", steering_only=True, select_center_steering=True, turn_weight=3,
+        refit_epochs=8, refit_validate_every=1, refit_lr_patience=1, refit_early_stop_patience=2,
+        image_size=(32, 32), export_npz=True,
+    )
+    monkeypatch.setattr(executor, "_evaluate", lambda *args, **kwargs: (
+        1.0, 1.0, {"steering": {"mae": 1.0, "rmse": 1.0}}, 1.0,
+    ))
+    metrics = executor.evaluate_final({"lr": 0.001, "batch_size": 2, "optimizer": "adam"},
+                                      checkpoint=tmp_path / "best_checkpoint.bin")
+    assert metrics["refit_early_stopped"] and metrics["epochs_completed"] == 3
+    assert [point["lr"] for point in metrics["refit_validation_curve"]] == [0.001, 0.001, 0.0005]
+    export = Path(metrics["model_export"])
+    config = read_manifest(export)["model_config"]
+    assert config["epoch"] == 1 and config["target_names"] == ["steering"]
+    assert Serializer.load_model(export)(Tensor(frame[None])).shape == (1, 1)
 
 
 def test_donkeycar_holdout_orders_ids_and_preserves_steering(tmp_path):

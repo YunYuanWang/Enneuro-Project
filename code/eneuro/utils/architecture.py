@@ -12,6 +12,8 @@ from ..base import functions as F
 from ..base.core import Config, Function
 from ..base.parameter import Parameter
 from ..nn import module as nn
+from ..nn.paddle_car import Dropout, elu
+from ..nn.resnet18_regression import ResNet18Regressor
 
 
 class _MaxPoolPad(Function):
@@ -97,6 +99,7 @@ def _identity(x):
 
 _FUNCTIONS = {
     "ReLU": F.relu,
+    "ELU": elu,
     "Sigmoid": F.sigmoid,
     "Flatten": F.flatten,
     "GlobalAveragePooling": F.global_average_pooling,
@@ -109,6 +112,7 @@ _CONV_FIELDS = ("out_channels", "kernel_size", "stride", "pad", "in_channels",
                 "visualize", "dilation")
 _FIELDS = {
     nn.Linear: ("in_size", "out_size"),
+    Dropout: ("probability", "seed"),
     nn.Conv2d: _CONV_FIELDS + ("groups", "depthwise"),
     nn.Deconv2d: _CONV_FIELDS,
     nn.BatchNorm: ("num_features", "num_dims", "eps", "momentum"),
@@ -121,7 +125,7 @@ _FIELDS = {
 }
 _CLASSES = {
     cls.__name__: cls for cls in
-    (*_FIELDS, nn.LeNet, nn.AlexNet, nn.ResNet18, nn.VGG, nn.CNNWithPooling,
+    (*_FIELDS, nn.LeNet, nn.AlexNet, nn.ResNet18, ResNet18Regressor, nn.VGG, nn.CNNWithPooling,
      nn.MLP, nn.ResidualBlock, nn.FusedConvReLU, nn.FusedConvBNReLU)
 }
 
@@ -185,6 +189,8 @@ def _describe(model):
     name = kind.__name__
     if kind is TorchGraph:
         return model.config()
+    if kind is nn.FrozenBackbone:
+        return {"type": "FrozenBackbone", "backbone": _describe(model.backbone)}
     if kind is nn.Sequential:
         config = {"layers": [_describe(op) for _, op in _sequence_children(model)]}
         if hasattr(model, "pytorch_names"):
@@ -205,6 +211,8 @@ def _describe(model):
         if kind is nn.FusedConvBNReLU:
             params.update(eps=model.bn.eps, momentum=model.bn.momentum)
         return _named_config(model, params)
+    if kind is ResNet18Regressor:
+        return _named_config(model, {"out_features": model.fc.out_size})
     if kind in (nn.LeNet, nn.AlexNet, nn.ResNet18, nn.VGG):
         last = {nn.VGG: "fc2", nn.ResNet18: "fc"}.get(kind, "fc3")
         params = dict(in_channels=model.in_channels,
@@ -250,6 +258,8 @@ def build_model(config, *, defer_weights=False):
             model.pytorch_names = tuple(names)
         return model
     kind = config.get("type")
+    if kind == "FrozenBackbone":
+        return nn.FrozenBackbone(build_model(config["backbone"], defer_weights=defer_weights))
     if kind == "TorchGraph":
         from .torch_graph import TorchGraph
         return TorchGraph.from_config(config, defer_weights=defer_weights)

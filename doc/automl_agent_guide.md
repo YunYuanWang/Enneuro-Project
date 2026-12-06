@@ -222,12 +222,70 @@ $env:CUPY_CACHE_DIR = Join-Path ([IO.Path]::GetTempPath()) 'enneuro-cupy-cache'
 $env:CUDA_VISIBLE_DEVICES = '-1'
 python -X utf8 -u demos/automl_car_cuda.py --data-dir $car --device cpu `
   --trials 1 --epochs 1 --refit-epochs 2 --refit-validate-every 1 --max-samples 36 --batch-sizes 4 `
-  --lr-min 3e-5 --lr-max 6e-5 --optimizers adam --augment --turn-weight 3 --budget-minutes 3 `
+  --lr-min 3e-5 --lr-max 6e-5 --optimizers adam --augment --turn-weight 3 --budget-minutes 3 --export-npz `
   --log-file (Join-Path $run 'training.log') --output (Join-Path $run 'results')
 Get-Content (Join-Path $run 'training.log') -Tail 10
 ```
 
 正式训练用 `--device cuda`，去掉 `--max-samples`，并使用新输出目录。如果当前 PowerShell 会话隐藏了 GPU，先执行 `Remove-Item Env:CUDA_VISIBLE_DEVICES`。训练日志包含数据划分、选参指标、逐批进度、训练损失和测试分数。
+
+`--model pilotnet` 使用保留空间位置的轻量卷积模型。`--steering-only` 可将该模型或 ResNet18 改为单转向输出。`--refit-lr-patience` 和 `--refit-early-stop-patience` 按验证次数计算，需启用 `--refit-validate-every`。前者在验证停滞后将学习率减半，最低为初始值的 5%。后者停止终训并恢复最低验证误差的权重。验证曲线记录每次评估使用的学习率。
+
+下面用 PowerShell 对 PilotNet、Critic 和 Pruner 做小样本验证。
+
+```powershell
+$car = 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data'
+$run = Join-Path ([IO.Path]::GetTempPath()) "enneuro-pilotnet-$([guid]::NewGuid())"
+python -X utf8 -u demos/automl_car_cuda.py --data-dir $car --output $run --device cpu `
+  --model pilotnet --steering-only --augment --turn-weight 3 --max-samples 36 --batch-sizes 4 `
+  --lr-min 3e-5 --lr-max 6e-5 --optimizers adam --trials 2 --epochs 4 --budget-minutes 3 `
+  --critic --pruner median --pruner-startup-trials 1 --pruner-min-trials 1 `
+  --refit-epochs 5 --refit-validate-every 1 --refit-lr-patience 1 --refit-early-stop-patience 2
+```
+
+`--model paddle` 使用 EnNeuro 原生实现的单转向模型，包含五层卷积、ELU、Dropout 和四层全连接。输入裁剪道路区域、缩放到 200×66、转为 YUV 并归一化到 `[-1, 1]`。导出的 NPZ 会记录预处理方式，模拟器加载时自动应用。训练、导出和推理依赖 EnNeuro，无需安装 Paddle。 [网络结构](https://github.com/jm12138/car-behavioral-cloning-paddle/blob/main/car/model.py) · [参考预处理](https://github.com/jm12138/car-behavioral-cloning-paddle/blob/main/car/utils.py)
+
+以下 PowerShell 命令完成优先候选的快速搜索、终训、导出及单帧推理。
+
+```powershell
+$car = 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data'
+$run = Join-Path ([IO.Path]::GetTempPath()) "enneuro-car-reference-$([guid]::NewGuid())"
+python -X utf8 -u demos/automl_car_cuda.py --data-dir $car --output $run --device cpu `
+  --model paddle --augment --turn-weight 3 --max-samples 36 --batch-sizes 4 `
+  --lr-min 3e-5 --lr-max 6e-5 --optimizers adam --trials 2 --epochs 4 --budget-minutes 3 `
+  --critic --pruner median --pruner-startup-trials 1 --pruner-min-trials 1 `
+  --refit-epochs 4 --refit-validate-every 1 --refit-lr-patience 1 --refit-early-stop-patience 2
+$image = Get-ChildItem (Join-Path $car 'IMG') -Filter 'center*.jpg' |
+    Select-Object -First 1 -ExpandProperty FullName
+python -X utf8 demos/drive_car_simulator.py (Join-Path $run 'best_model.npz') --device cpu --check-image $image
+```
+
+Ubuntu 的 `demos/run_car_training_study.py` 比较参考架构单转向、ResNet18 四目标、PilotNet 单转向和 PilotNet 四目标。各组使用相同的时序划分、中心转向评估及终训策略，维护各自的 `training.log`、`report.json`、`events.jsonl`、`critic_history.jsonl` 和 `best_model.npz`。GPU 和算子专家参与各组搜索，基准专家为同协议的 ResNet18 提供历史配置。各组启用 Critic 复跑及中位数剪枝，终训最多 100 轮，每 2 轮验证一次，3 次验证无显著改善后降低学习率，10 次后早停并恢复最佳权重。
+
+指定 `--parallel` 后，参考架构先在 GPU-2 启动，ResNet18 在显存充足时并行启动。两组结束后再运行两组 PilotNet。两路各限制 CuPy 显存池为 2,048 MiB。第二路启动需连续两次测得空余显存至少 14,336 MiB 和利用率不高于 65%。抢占时，第二路在低于 10,240 MiB 时优先暂停，第一路的暂停线为 8,192 MiB。一次显存不足后等 300 秒再检查，暂停后保留已完成的搜索试验。
+
+### ResNet34 迁移训练
+
+用 `demos/prepare_car_resnet34.py` 把公开的 TorchVision ImageNet 权重转成原生 NPZ。转换会核对两侧的前向输出。`--model pretrained --init-model` 从初始化包读取结构、权重和输入预处理，供 Agent 的每次试验和终训重新加载。ResNet34 冻结 stem 及前三个残差阶段，包括其 BatchNorm 统计量，训练第四阶段和单转向头。TorchVision 仅用于一次性转换。 [官方权重说明](https://docs.pytorch.org/vision/main/models/generated/torchvision.models.resnet34.html)
+
+在工作树根目录运行以下 PowerShell 命令。已有初始化 NPZ 时可从训练命令开始。`--train-stride 6` 对训练集按驾驶记录抽样，各记录的摄像头图像一起保留，验证和测试保持完整。以下 `--max-samples 36` 用于端到端验证，正式训练可去掉。
+
+```powershell
+$car = 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data'
+$run = Join-Path ([IO.Path]::GetTempPath()) "enneuro-transfer-$([guid]::NewGuid())"
+New-Item -ItemType Directory -Path $run | Out-Null
+$weights = Join-Path $run 'resnet34-b627a593.pth'
+$init = Join-Path $run 'imagenet-initializer.npz'
+Invoke-WebRequest 'https://download.pytorch.org/models/resnet34-b627a593.pth' -OutFile $weights
+python -X utf8 demos/prepare_car_resnet34.py --weights $weights --output $init
+python -X utf8 -u demos/automl_car_cuda.py --data-dir $car --output (Join-Path $run 'results') `
+  --model pretrained --init-model $init --steering-only --device cpu --max-samples 36 `
+  --augment --turn-weight 3 --batch-sizes 4 --optimizers adam --lr-min 8e-5 --lr-max 1e-4 `
+  --trials 1 --epochs 1 --refit-epochs 1 --refit-validate-every 1 --budget-minutes 3
+$image = Get-ChildItem (Join-Path $car 'IMG') -Filter 'center*.jpg' |
+    Select-Object -First 1 -ExpandProperty FullName
+python -X utf8 demos/drive_car_simulator.py (Join-Path $run 'results/best_model.npz') --device cuda --check-image $image
+```
 
 Ubuntu 定时任务每 30 分钟调用 `demos/launch_car_automl_when_idle.py` 检查 GPU-0 和 GPU-2，执行时间为每小时第 00 和 30 分钟。发现可用卡后等 2 秒，对同一张卡复核一次。两次读数均需满足显存已用量最多 1,024 MiB、空余至少 8,192 MiB、利用率不高于 5%。`--check-only` 执行本轮检查并显示读数。成功完成一次训练后，同一任务输出目录会跳过后续训练。当前部署的 cron 日志位于 `artifacts/automl_car_scheduled/watcher.log`，单次训练日志与模型分别位于 `run-*/training.log` 和 `run-*/results/`。
 
