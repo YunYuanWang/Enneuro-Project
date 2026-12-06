@@ -233,13 +233,27 @@ Ubuntu 定时任务每 30 分钟调用 `demos/launch_car_automl_when_idle.py` �
 
 宿主机上的任务使用 CUDA 13.0 的 `CUDA_PATH` 和 `LD_LIBRARY_PATH`，从 `crontab -l` 可查看实际路径和参数。当前使用 Matérn-5/2 贝叶斯搜索和中位数剪枝，搜索预算 480 分钟，每组 8 轮，最多 24 组。学习率在 `3e-5` 到 `2e-3` 间按对数采样，批大小为 16 或 32，优化器为 Adam、MomentumSGD 或 SGD。重训运行 100 轮，每 5 轮验证并保留分数最好的检查点。
 
-把 `best_checkpoint.bin` 和 `best_checkpoint.config.json` 放到 Windows 的同一目录。配置记录模型类型、输出顺序、输入尺寸和反标准化统计量。下面的命令从仓库根目录在 RTX 4060 上推理一帧，填写复制后的模型路径和实际的中心摄像头 JPEG 路径。
+Windows 模拟器可以直接加载 `best_model.npz`。模型包内含输入尺寸、输出顺序、反标准化参数和所选轮次。2026 年 12 月 5 日开始的 RTX 3090 训练重训了 100 轮，导出内层验证分数最低的第 50 轮。本工作树在该模型包可用时默认加载它。仍可传入指定的 `.npz` 文件，或传入配有同名 `.config.json` 的 `.bin` 文件。
+
+先用一张外层留出集的中心摄像头帧验证权重和 WebSocket 接口，再启动驾驶服务。替换 `$dataDir` 可选择其他车辆数据目录，`$image` 应指向其中实际存在的中心摄像头帧。
 
 ```powershell
-$checkpoint = 'D:\Undergraduate\WZH\EnNeuro\Enneuro-Project\artifacts\car_demo\best_checkpoint.bin'
-$image = Get-ChildItem 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data\IMG' -Filter 'center*.jpg' |
-    Select-Object -First 1 -ExpandProperty FullName
-python -X utf8 demos/drive_car_simulator.py $checkpoint --device cuda --check-image $image
+$repo = 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent'
+$dataDir = 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data\data_merged'
+$checkpoint = Join-Path $repo 'artifacts\automl-car-scheduled\run-20261205-225110-859029\results\best_model.npz'
+$image = Join-Path $dataDir 'IMG\center_2026_12_02_13_28_05_899.jpg'
+python -X utf8 (Join-Path $repo 'demos\check_car_simulator.py') $checkpoint $image 50
+python -X utf8 (Join-Path $repo 'demos\drive_car_simulator.py') $checkpoint
+```
+
+服务开始监听 `127.0.0.1:4567` 后，在 Udacity 模拟器中选择 **Autonomous Mode**。驾驶服务使用模型的中心相机转向预测，并通过车速和转向计算油门。使用本机 RTX 4060 时，可激活已安装 CuPy 的 `EnNeuro` 环境，将缓存设为 `$env:CUPY_CACHE_DIR = Join-Path ([IO.Path]::GetTempPath()) 'enneuro-simulator-cupy'`，并在两条 Python 命令末尾追加 `--device cuda`。
+
+RTX 3090 训练的单输出 Paddle 风格模型也可由同一服务加载。模型包指定 `200×66` 道路裁剪和 YUV 预处理，重训在第 24 轮早停并导出第 4 轮。沿用上面的 `$repo` 和 `$image`，停止正在监听 `4567` 的服务后，用以下命令切换到该权重。
+
+```powershell
+$checkpoint = Join-Path $repo 'artifacts\automl-car-scheduled\run-20261206-155843-771669\results\best_model.npz'
+python -X utf8 (Join-Path $repo 'demos\check_car_simulator.py') $checkpoint $image 4
+python -X utf8 (Join-Path $repo 'demos\drive_car_simulator.py') $checkpoint
 ```
 
 ## 历史 DonkeyCar 转向数据

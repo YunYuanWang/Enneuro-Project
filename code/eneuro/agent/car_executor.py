@@ -64,8 +64,9 @@ class _NonFiniteTrial(ValueError):
     epochs_completed: int = 0
 
 
-def preprocess_camera_image(encoded_image: bytes, image_size: tuple[int, int]) -> np.ndarray:
-    """将摄像头图像解码为模型使用的 RGB、CHW、float32 输入。"""
+def preprocess_camera_image(encoded_image: bytes, image_size: tuple[int, int], *,
+                            preprocessing: str = "rgb") -> np.ndarray:
+    """将摄像头图像解码为指定模型使用的 CHW、float32 输入。"""
     if not encoded_image:
         raise ValueError("摄像头图像为空")
     try:
@@ -76,6 +77,15 @@ def preprocess_camera_image(encoded_image: bytes, image_size: tuple[int, int]) -
     image = cv2.imdecode(np.frombuffer(encoded_image, dtype=np.uint8), cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError("OpenCV 无法解码摄像头图像")
+    if preprocessing == "paddle_yuv":
+        road = image[60:-25]
+        if not road.size:
+            raise ValueError("摄像头图像高度不足，无法裁剪道路区域")
+        road = cv2.resize(road, image_size, interpolation=cv2.INTER_AREA)
+        road = cv2.cvtColor(road, cv2.COLOR_BGR2YUV)
+        return np.asarray(road, dtype=np.float32).transpose(2, 0, 1) / 127.5 - 1.0
+    if preprocessing != "rgb":
+        raise ValueError(f"不支持的车载图像预处理：{preprocessing}")
     image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
     image = cv2.resize(image, image_size, interpolation=cv2.INTER_AREA)
     return np.asarray(image, dtype=np.float32).transpose(2, 0, 1) / 255.0

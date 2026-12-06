@@ -62,9 +62,10 @@ def main():
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("image", type=Path)
     parser.add_argument("expected_epoch", type=int)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="模拟器推理设备")
     args = parser.parse_args()
     try:
-        model = DriverModel(args.checkpoint)
+        model = DriverModel(args.checkpoint, device=args.device)
         if model.epoch != args.expected_epoch:
             raise ValueError(f"权重记录了 {model.epoch} 轮，预期 {args.expected_epoch} 轮")
         control = asyncio.run(check_simulator(model, args.image.read_bytes()))

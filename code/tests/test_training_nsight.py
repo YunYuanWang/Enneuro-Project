@@ -14,8 +14,8 @@ def test_nvtx_is_lazy_and_balances_ranges_on_error(monkeypatch):
     provider = ModuleType("nvtx")
 
     @contextmanager
-    def annotate(name, *, domain):
-        events.append(("start", domain, name))
+    def annotate(name, *, domain, color):
+        events.append(("start", domain, name, color))
         try:
             yield
         finally:
@@ -35,7 +35,7 @@ def test_nvtx_is_lazy_and_balances_ranges_on_error(monkeypatch):
         raise RuntimeError("failed forward pass")
     assert enabled.backend == "nvtx"
     assert enabled.domain == "eneuro"
-    assert events == [("start", "eneuro", "forward"), ("stop", "eneuro", "forward")]
+    assert events == [("start", "eneuro", "forward", 0xFF64A7ED), ("stop", "eneuro", "forward")]
 
 
 def test_nvtx_ignores_optional_provider_initialization_errors(monkeypatch):
@@ -50,6 +50,39 @@ def test_nvtx_ignores_optional_provider_initialization_errors(monkeypatch):
     markers = nsight.NVTX(enabled=True)
     with markers.range("forward"):
         assert markers.backend is None
+
+
+@pytest.mark.parametrize("backend", ["nvtx", "cupy"])
+def test_nvtx_range_colors_match_phase_on_both_providers(monkeypatch, backend):
+    events = []
+
+    @contextmanager
+    def range_factory(name, **attributes):
+        events.append((name, attributes))
+        yield
+
+    markers = nsight.NVTX(enabled=True)
+    monkeypatch.setitem(vars(markers), "_provider", (backend, range_factory))
+    phases = [
+        ("data_wait", 0xFFF2B35D),
+        ("transfer", 0xFF55C4CF),
+        ("forward", 0xFF64A7ED),
+        ("validation_forward", 0xFF64A7ED),
+        ("nn/forward:Sequential", 0xFF64A7ED),
+        ("loss", 0xFFF28DA9),
+        ("backward", 0xFFB99CEB),
+        ("autograd/backward:BatchNorm2d", 0xFFB99CEB),
+        ("optimizer", 0xFF6CCB9D),
+        ("nn/optimizer:Adam", 0xFF6CCB9D),
+    ]
+    for name, _ in phases:
+        with markers.range(name):
+            pass
+
+    if backend == "nvtx":
+        assert events == [(name, {"domain": "eneuro", "color": color}) for name, color in phases]
+    else:
+        assert events == [(name, {"argb_color": color}) for name, color in phases]
 
 
 @pytest.mark.parametrize("batch_every", [0, 2])
@@ -69,7 +102,7 @@ def test_trainer_nvtx_ranges_cover_unsampled_batches(monkeypatch, batch_every):
     provider = ModuleType("nvtx")
 
     @contextmanager
-    def annotate(name, *, domain):
+    def annotate(name, *, domain, color):
         assert domain == "eneuro"
         stack.append(name)
         events.append(tuple(stack))

@@ -8,6 +8,7 @@ import base64
 import json
 import logging
 import sys
+from functools import partial
 from math import isfinite
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +17,8 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL = ROOT / "artifacts" / "car_beyesian_full_20261110_005640" / "best_checkpoint.bin"
+SCHEDULED_MODEL = (ROOT / "artifacts" / "automl-car-scheduled" / "run-20261205-225110-859029"
+                   / "results" / "best_model.npz")
 REFIT_DIR = ROOT / "artifacts" / "car_simulator_refit_100"
 REFIT_MODEL = REFIT_DIR / "checkpoint.bin"
 REFIT_VERIFIED = REFIT_DIR / "simulator_verified.json"
@@ -24,29 +27,85 @@ MAX_SPEED, MIN_SPEED = 25.0, 10.0
 LOGGER = logging.getLogger(__name__)
 
 
+def default_checkpoint() -> Path:
+    if SCHEDULED_MODEL.is_file():
+        return SCHEDULED_MODEL
+    return REFIT_MODEL if REFIT_VERIFIED.is_file() else DEFAULT_MODEL
+
+
+def inference_elu(x):
+    from eneuro.base import Tensor
+    from eneuro.base.functions import get_array_module
+
+    values = x.data
+    xp = get_array_module(values)
+    output = xp.maximum(values, 0) + xp.expm1(xp.minimum(values, 0))
+    return Tensor(output, device=x.device)
+
+
+def build_driver_sequence(config: dict):
+    from eneuro.nn.module import Sequential
+    from eneuro.utils.architecture import build_model
+
+    specs = config.get("layers")
+    if not specs:
+        raise ValueError("Sequential 驾驶模型需要包含层定义的 .npz 模型包")
+
+    layers = []
+    for spec in specs:
+        if spec["type"] == "ELU" and not spec.get("params"):
+            layer = inference_elu
+        elif spec["type"] == "Dropout":
+            # Dropout 在推理时是恒等映射。保留层索引以匹配导出的张量路径。
+            layer = build_model({"type": "Identity"})
+        else:
+            layer = build_model(spec, defer_weights=True)
+        layers.append(layer)
+    return Sequential(*layers)
+
+
 class DriverModel:
     def __init__(self, checkpoint: Path, *, device: str = "cpu"):
         sys.path.insert(0, str(ROOT / "code"))
         from eneuro.agent.car_executor import preprocess_camera_image
         from eneuro.base import Config, Tensor
         from eneuro.nn.resnet18_regression import ResNet18Regressor
+        from eneuro.utils.model_archive import read_archive
+        from eneuro.utils.model_state import load_model_state_dict
         from eneuro.utils.serializer import Serializer
 
-        config_file = checkpoint.with_suffix(".config.json")
-        config = json.loads(config_file.read_text(encoding="utf-8"))["model_config"]
-        if config["type"] != "ResNet18Regressor" or "steering" not in config["target_names"]:
-            raise ValueError("需要包含转向预测的 ResNet18Regressor 权重")
+        weights = None
+        if checkpoint.suffix.lower() == ".npz":
+            manifest, weights = read_archive(checkpoint)
+            if manifest["uninitialized"]:
+                raise ValueError("导出的驾驶模型包含未初始化的参数")
+            config = manifest.get("model_config")
+        else:
+            config_file = checkpoint.with_suffix(".config.json")
+            config = json.loads(config_file.read_text(encoding="utf-8"))["model_config"]
+        if not isinstance(config, dict) or "steering" not in config.get("target_names", ()):
+            raise ValueError("驾驶模型需要包含转向输出")
+        model_type = config.get("type")
+        if model_type == "ResNet18Regressor":
+            self.model = ResNet18Regressor(out_features=config["out_features"])
+        elif model_type == "Sequential":
+            self.model = build_driver_sequence(config)
+        else:
+            raise ValueError(f"不支持的驾驶模型类型：{model_type}")
         self.image_size = tuple(config["image_size"])
         self.target_names = config["target_names"]
         normalization = config["target_normalization"]
         self.means = [normalization[name]["mean"] for name in self.target_names]
         self.scales = [normalization[name]["scale"] for name in self.target_names]
-        self.preprocess = preprocess_camera_image
+        self.preprocess = partial(preprocess_camera_image, preprocessing=config.get("preprocessing", "rgb"))
         self.config = Config
         self.tensor = Tensor
         self.device = device
-        self.model = ResNet18Regressor(out_features=config["out_features"])
-        self.epoch = Serializer.load_checkpoint_binary(checkpoint, self.model, SimpleNamespace())
+        if weights is None:
+            self.epoch = Serializer.load_checkpoint_binary(checkpoint, self.model, SimpleNamespace())
+        else:
+            self.epoch = int(config["epoch"])
+            load_model_state_dict(self.model, weights, preserve_dtype=True)
         self.model.to(device)
 
     def predict(self, image: bytes) -> dict[str, float]:
@@ -140,17 +199,17 @@ async def serve_simulator(model: DriverModel, image_folder: Path | None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path, nargs="?",
-                        help="本项目生成的终训权重 .bin，需与同名 .config.json 放在一起")
+                        help="终训模型包 .npz，或配有同名 .config.json 的旧版 .bin 权重")
     parser.add_argument("image_folder", type=Path, nargs="?", help="可选的摄像头图像保存目录")
-    parser.add_argument("--check-image", type=Path, help="对一张图片推理并打印四项预测")
+    parser.add_argument("--check-image", type=Path, help="对一张图片推理并打印模型预测")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="模拟器推理设备")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("websockets.server").setLevel(logging.WARNING)
     try:
-        checkpoint = args.model or (REFIT_MODEL if REFIT_VERIFIED.is_file() else DEFAULT_MODEL)
+        checkpoint = args.model or default_checkpoint()
         model = DriverModel(checkpoint, device=args.device)
-        LOGGER.info("已加载 %d 轮终训权重 %s", model.epoch, checkpoint)
+        LOGGER.info("已加载第 %d 轮权重 %s", model.epoch, checkpoint)
         if args.check_image:
             print(json.dumps(model.predict(args.check_image.read_bytes()), indent=2))
             return
