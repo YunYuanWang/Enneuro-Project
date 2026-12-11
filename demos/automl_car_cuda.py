@@ -22,6 +22,7 @@ from eneuro.agent.car_executor import PADDLE_IMAGE_SIZE, STEERING_AUGMENTATION
 from eneuro.agent.pruner import MedianPruner
 from eneuro.agent.search import DEFAULT_GP_KERNEL, GP_KERNELS, SEARCH_STRATEGIES
 from eneuro.agent.timed_search import run_timed_search
+from eneuro.agent.trial_tools import TrialTools
 
 
 class _Tee:
@@ -146,7 +147,7 @@ def main() -> int:
         print(f"训练日志 {log_path.resolve()} | {datetime.now().astimezone().isoformat(timespec='seconds')}",
               flush=True)
         try:
-            return run(args)
+            return run_from_sources(parser, args, run)
         except Exception as exc:
             traceback.print_exception(exc)
             return 1
@@ -188,17 +189,23 @@ def run(args: argparse.Namespace, *, record_progress: bool = False) -> int:
               f"batch {batch}/{batches} | 图片 {samples}/{total} | "
               f"batch MSE {metrics['loss']:.6f} | 已用 {metrics['elapsed_s']:.1f}s", flush=True)
 
-    executor = CarBehavioralCloningExecutor(
-        args.data_dir, device=device, backend="cupy", device_id=args.device_id, seed=args.seed,
+    init_model = getattr(args, "init_model", None)
+    executor_options = dict(
+        data_dir=str(args.data_dir.resolve()), device=device, backend="cupy", device_id=args.device_id, seed=args.seed,
         epochs=args.epochs, refit_epochs=args.refit_epochs, image_size=(args.image_width, args.image_height),
         max_samples=args.max_samples, cameras=tuple(args.cameras), model=getattr(args, "model", "resnet18"),
-        on_batch=show_batch if log_interval else None, select_center_steering=center_steering,
+        select_center_steering=center_steering,
         augment=augment, turn_weight=turn_weight, turn_threshold=turn_threshold,
         refit_validate_every=refit_validate_every, export_npz=getattr(args, "export_npz", False),
         steering_only=steering_only, refit_lr_patience=refit_lr_patience,
         refit_early_stop_patience=refit_early_stop_patience,
-        init_model=getattr(args, "init_model", None), train_stride=getattr(args, "train_stride", 1),
+        init_model=str(init_model.resolve()) if init_model is not None else None,
+        train_stride=getattr(args, "train_stride", 1),
     )
+    on_batch = show_batch if log_interval else None
+    executor = CarBehavioralCloningExecutor(**executor_options, on_batch=on_batch)
+    tools = (TrialTools("car", {**executor_options, "log_every_batches": log_interval}, on_batch=on_batch)
+             if getattr(args, "trial_tools", False) else None)
     device_name = executor.device_name
     backend = "CUDA CuPy" if device == "cuda" else "NumPy"
     print(f"设备 {device_name} | {backend} | EnNeuro {executor.model_name}", flush=True)
@@ -259,6 +266,7 @@ def run(args: argparse.Namespace, *, record_progress: bool = False) -> int:
         resume_report=getattr(args, "resume_report", None),
         checkpoint_search=getattr(args, "checkpoint_search", False),
         critic=getattr(args, "critic", False),
+        trial_tools=tools,
         trigger=getattr(args, "trigger", None),
         expert_reports=expert_reports,
         protocol={

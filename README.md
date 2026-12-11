@@ -1,5 +1,9 @@
 # EnNeuro: A Lightweight CNN Framework
 
+[中文使用文档与 API 参考](doc/index.html) · [完整训练脚本（直接配置与 Agent 搜索）](doc/html/train_example.py)
+
+在本地用浏览器打开 `doc/index.html` 即可离线阅读。框架接口或示例更新后，运行 `python doc/html/build.py` 重新生成文档，用 `python doc/html/build.py --check --smoke` 检查公开接口覆盖并试跑 CPU 示例和两种训练方式。
+
 ## 项目介绍
 
 EnNeuro是一个轻量级的卷积神经网络(CNN)框架，专为深度学习研究和教育目的设计。它提供了简洁易用的API，支持构建、训练和评估各种神经网络模型，包括全连接网络和卷积神经网络。
@@ -17,6 +21,38 @@ EnNeuro是一个轻量级的卷积神经网络(CNN)框架，专为深度学习�
 - **训练可视化**：支持训练过程的可视化
 - **单机多进程训练**支持同步 PS 和 Ring Allreduce。业务模块可从 `eneuro.train` 调用 `launch_distributed`。[并发训练用法与性能测试](code/eneuro/distributed/README.md)
 - **训练性能采集**支持 CPU、内存、GPU、阶段计时与 Nsight 标记。Trainer、AutoML 和分布式入口共享配置，MCP 客户端可读取运行报告。[训练性能采集指南](doc/training_profiling.md)、[代码 API README](code/eneuro/profiling/README.md)、[使用示例](doc/profiling_examples.md)
+
+## 权重初始化
+
+构建模型时传入 `weight_init`。省略时沿用原来的缩放正态分布，偏置仍从零开始。Kaiming、Xavier 和 LeCun 也会随机采样，区别在于如何根据层的连接数控制方差。
+
+```python
+from eneuro import nn
+from eneuro.base import functions as F
+
+model = nn.LeNet(weight_init="kaiming_normal")
+mlp = nn.MLP([128, 10], weight_init="xavier_uniform")
+
+# 隐藏层使用 ReLU，输出层单独指定 Xavier。
+net = nn.Sequential(
+    nn.Linear(128, in_size=784, weight_init="kaiming_uniform"),
+    F.relu,
+    nn.Linear(10, weight_init="xavier_uniform"),
+)
+```
+
+| 方案 | 目标方差 | 常见用途 |
+| --- | --- | --- |
+| `kaiming_normal`、`kaiming_uniform` | `2 / fan_in` | ReLU 隐藏层 |
+| `xavier_normal`、`xavier_uniform` | `2 / (fan_in + fan_out)` | Sigmoid 或线性输出层 |
+| `lecun_normal`、`lecun_uniform` | `1 / fan_in` | SELU 隐藏层 |
+| `zeros`、`ones` | 0 | 数值测试，避免用于整网训练 |
+
+`kaiming`、`xavier`、`lecun` 分别简写自 `kaiming_normal`、`xavier_uniform`、`lecun_normal`。卷积按每组输入和输出通道数乘以卷积核面积计算连接数。未指定输入维度时，层在首次前向时初始化一次。已加载的权重会直接参与计算。
+
+- `nn.Sequential(*layers, weight_init="kaiming_normal")` 统一覆盖子层的选择。保留各层独立设置时，省略容器的 `weight_init`。
+- 自定义模型可在注册完子层后调用 `self.initialize_weights("kaiming_normal")`。该方法会重置已有的可训练全连接、卷积和转置卷积权重，保留偏置、BatchNorm 状态和冻结权重。请在加载预训练权重和开始训练之前调用。
+- `eneuro.utils.architecture.build_model(config, weight_init="xavier_uniform")` 支持整网覆盖。配置也可直接写顶层 `weight_init`，或在各层 `params` 中分别指定。Web 接口 `POST /api/models/build` 可传入 `{"preset": "LeNet", "weight_init": "kaiming_normal"}`。
 
 ## 安装
 

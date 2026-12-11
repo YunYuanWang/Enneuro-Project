@@ -1,6 +1,6 @@
 # EnNeuro AutoML Agent 使用指南
 
-所有启动脚本都接受 `--strategy random|local|evolutionary|beyesian`，默认使用 `random`。策略决定下一次试验的超参数，启动脚本决定数据集、模型和训练预算。Python 调用方式与策略细节见 [Agent 接口](automl_agent_api.md)。
+常规调参入口都接受 `--strategy random|local|evolutionary|beyesian`，默认使用 `random`。策略决定下一次试验的超参数，启动脚本决定数据集、模型和训练预算。Python 调用方式与策略细节见 [Agent 接口](automl_agent_api.md)。
 
 ## 环境与快速验证
 
@@ -32,6 +32,44 @@ $env:PATH = "$env:CUDA_PATH\bin;$env:PATH"
 python -m pip install -r requirements-cuda.txt
 ```
 
+## 中期汇报演示
+
+以下命令在 PowerShell 中依次验证三项演示，输出保存在 `artifacts/agent_midterm/run-*`。默认使用脚本生成的少量样本，模型在 CPU 上用 EnNeuro 实际训练。训练演示依赖 NumPy、OpenCV 和 Matplotlib。
+
+```powershell
+$demo = 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent\tests\run_agent_midterm_demos.ps1'
+& $demo
+```
+
+| 演示 | 现场观察 | 验证证据 |
+| --- | --- | --- |
+| `-Demo nonfinite` | 候选先正常完成第 1 轮。脚本在第 2 轮计算前向训练标签注入 NaN，训练器报告训练损失出现非有限值，Critic 给出 `nonfinite_metric` 和 `stop_trial`。 | `training.jsonl` 记录异常前的正常指标，`critic_history.jsonl` 记录判定及证据路径。Critic 定位到训练损失，演示脚本另行记录标签注入位置。 |
+| `-Demo checkpoint` | 候选完成训练并生成检查点清单后，脚本改动当次检查点的一个字节。训练子进程正常退出，证据校验发现文件摘要与清单不一致，Critic 给出 `checkpoint_invalid` 和 `report`。默认样本中，这次候选的原始验证 MSE 更低，仍被排除出排名。 | 对照 `evidence.json`、检查点清单及 `critic_history.jsonl`，查看训练状态、校验原因和处理动作。 |
+| `-Demo search` | 随机搜索与 Benchmark 专家引导搜索使用相同的当前试验次数、种子和验证划分。专家以历史报告中的候选替换首个提案，重新训练并评分。更换历史报告的验证划分后，搜索维持原有候选序列。 | `events.jsonl` 的 `expert_applied`、`decide` 和 `feedback` 串起建议、实际训练配置与实测结果。历史搜索有单独的试验成本，当前分数只代表这次固定种子的演示。 |
+
+前两项会保留上一个通过 Critic 校验的检查点，随后由演示脚本显式加载该检查点，从第 3 轮继续训练。检查点损坏场景在独立子进程中续训和复评。`recovery_demo.json` 保存恢复来源、续训轮次、验证 MSE、模型参数和优化器状态的对照结论。任何验证条件失败都会让启动脚本以错误退出。
+
+搜索演示中，历史报告的最佳配置来自 12 次试验。当前两组各训练 4 次，固定种子下最佳验证准确率分别为 65.83% 和 87.50%。如需生成按试验次数对比验证误差的 SVG，可直接给搜索脚本加 `--plot`。
+
+```powershell
+python -X utf8 -u 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent\demos\demo_agent_expert_search.py' --plot
+```
+
+如需换成本机车辆样本，可直接指定数据集和绝对路径。Car Behavioral Cloning 数据根目录会自动解析其 `data` 子目录。
+
+```powershell
+& $demo -Demo nonfinite -VehicleDataset car `
+    -VehicleData 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data'
+& $demo -Demo checkpoint -VehicleDataset donkeycar `
+    -VehicleData 'D:\Undergraduate\WZH\EnNeuro\Enneuro-Project\tests\test_donkey\data'
+```
+
+如需介绍五个专家的分工，可接着运行现有的 [专家调用演示](../tests/demo_agent_experts_live.py)。它用模拟试验展示专家调用、反馈和候选变更。
+
+```powershell
+python -X utf8 -u 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent\tests\demo_agent_experts_live.py' --delay 0
+```
+
 ## 用实验事件启动调参并启用 Critic
 
 三个 CUDA 入口都接受 `--experiment-status` 和 `--event-inbox`。前者定时检查外部训练任务的 JSON 快照，后者接收训练任务或监控端追加的 JSONL 消息。消息格式如下。
@@ -42,12 +80,24 @@ python -m pip install -r requirements-cuda.txt
 
 训练端可用 `eneuro.agent.publish_event(inbox_path, message)` 推送。快照可用 `status` 表示同一个事件类型，建议采用写临时文件后替换的方式更新。监听器按 `event_id` 去重，状态保留到本次监听结束。同一次状态变化同时上报到两个入口时使用同一个 ID。默认只有 `anomaly` 和 `threshold` 触发搜索，`--event-types` 可配置其他类型。执行器、数据路径和预算都来自启动命令，事件中的配置或文件引用用于追溯。每次触发会在 `--output` 下建立独立运行目录，并把触发消息写入报告。
 
-`--critic` 为每个候选写入 `training.jsonl`、`validation.json` 和已完成轮次的检查点。Critic 读取证据，核对评估协议、指标、训练损失及采样到的显存占用。完成初检的候选用同一配置复跑一次，目标值须符合预设容差，复跑计入搜索墙钟预算。`critic_history.jsonl` 记录通过、早停或失败及其原因。失败时，`rollback` 事件指向上一组通过验证的配置和检查点。每个新候选仍按自身配置独立训练。
+`--critic` 使用同进程的训练与校验。`--trial-tools` 启用 Critic，并为每次候选训练、独立验证评测和复跑串行启动子进程。父进程在 epoch 边界返回剪枝决定，并在搜索截止时终止当前子进程。候选、复跑和独立评测都计入搜索墙钟预算，外层留出集在选参结束后单独评分。
 
-在已激活 EnNeuro CUDA Python 环境的 PowerShell 中运行以下脚本。`-Dataset` 可选 `mnist`、`car` 或 `donkeycar`，各数据路径也可通过参数覆盖。脚本验证同一事件从两个入口上报时只触发一次，以及候选复跑、检查点和独立测试均成功。
+每次尝试写入 `training.jsonl`、`validation.json` 和 `evidence.json`。证据文件分别记录期望协议和实测协议，后者包含数据版本、划分指纹及种子。工具模式额外记录子进程退出码、stderr 文件、采集指标及独立评测结果。`critic_history.jsonl` 保存判定、原因码、证据引用和 `unknowns`。确认训练 OOM 后，如搜索空间中还有更小的未试批大小，后续候选以新 ID 重新排队。`rollback` 事件保留上一组验证通过的配置和检查点引用。
+
+工具生成的检查点清单记录文件摘要、训练 epoch 和上下文。`TrialTools.start_training(..., resume_from=...)` 可在同一配置和数据上，从已完成或协作剪枝的轮次续训到更高的累计 epoch，输出写入新目录。CUDA 入口的 `--resume-report` 用于恢复搜索历史，选参过程中的失败仍由判定和动作处理。可通过下面的回归脚本验证模型、优化器、数据顺序及最终验证目标的恢复等价性。
 
 ```powershell
-& 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent\tests\run_agent_course_cuda.ps1'
+& 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent\tests\run_agent_tests.ps1'
+```
+
+在已激活 EnNeuro CUDA Python 环境的 PowerShell 中运行以下脚本。`-Dataset` 可选 `mnist`、`car` 或 `donkeycar`，`-InProcess` 可运行同进程路径。脚本检查事件去重、训练与独立评测的证据、候选复跑、检查点和独立测试。
+
+```powershell
+& 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent\tests\run_agent_course_cuda.ps1' `
+    -Dataset all `
+    -MnistData 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\code\tests\testdata\MNIST_data\mnist.pkl' `
+    -CarData 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data' `
+    -DonkeyData 'D:\Undergraduate\WZH\EnNeuro\Enneuro-Project\tests\test_donkey\data'
 ```
 
 ## 让主循环读取专业 Agent 的反馈
@@ -291,17 +341,19 @@ Ubuntu 定时任务每 30 分钟调用 `demos/launch_car_automl_when_idle.py` �
 
 宿主机上的任务使用 CUDA 13.0 的 `CUDA_PATH` 和 `LD_LIBRARY_PATH`，从 `crontab -l` 可查看实际路径和参数。当前使用 Matérn-5/2 贝叶斯搜索和中位数剪枝，搜索预算 480 分钟，每组 8 轮，最多 24 组。学习率在 `3e-5` 到 `2e-3` 间按对数采样，批大小为 16 或 32，优化器为 Adam、MomentumSGD 或 SGD。重训运行 100 轮，每 5 轮验证并保留分数最好的检查点。
 
-Windows 模拟器可以直接加载 `best_model.npz`。模型包内含输入尺寸、输出顺序、反标准化参数和所选轮次。2026 年 12 月 5 日开始的 RTX 3090 训练重训了 100 轮，导出内层验证分数最低的第 50 轮。本工作树在该模型包可用时默认加载它。仍可传入指定的 `.npz` 文件，或传入配有同名 `.config.json` 的 `.bin` 文件。
+Windows 模拟器可以直接加载 `best_model.npz`。模型包内含输入尺寸、输出顺序、反标准化参数和所选轮次。本工作树默认加载 2026 年 12 月 5 日开始训练的 ResNet18，使用该次重训中验证分数最低的第 50 轮权重。可通过位置参数指定其他 `.npz` 文件，或传入配有同名 `.config.json` 的 `.bin` 文件。
 
 先用一张外层留出集的中心摄像头帧验证权重和 WebSocket 接口，再启动驾驶服务。替换 `$dataDir` 可选择其他车辆数据目录，`$image` 应指向其中实际存在的中心摄像头帧。
 
 ```powershell
 $repo = 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent'
 $dataDir = 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data\data_merged'
-$checkpoint = Join-Path $repo 'artifacts\automl-car-scheduled\run-20261205-225110-859029\results\best_model.npz'
+$checkpoint = Join-Path $repo 'artifacts\automl-car-scheduled\resnet18-run-20261205-225110-859029\results\best_model.npz'
 $image = Join-Path $dataDir 'IMG\center_2026_12_02_13_28_05_899.jpg'
 python -X utf8 (Join-Path $repo 'demos\check_car_simulator.py') $checkpoint $image 50
-python -X utf8 (Join-Path $repo 'demos\drive_car_simulator.py') $checkpoint
+if ($LASTEXITCODE -eq 0) {
+    python -X utf8 (Join-Path $repo 'demos\drive_car_simulator.py')
+}
 ```
 
 服务开始监听 `127.0.0.1:4567` 后，在 Udacity 模拟器中选择 **Autonomous Mode**。驾驶服务使用模型的中心相机转向预测，并通过车速和转向计算油门。使用本机 RTX 4060 时，可激活已安装 CuPy 的 `EnNeuro` 环境，将缓存设为 `$env:CUPY_CACHE_DIR = Join-Path ([IO.Path]::GetTempPath()) 'enneuro-simulator-cupy'`，并在两条 Python 命令末尾追加 `--device cuda`。
@@ -309,10 +361,18 @@ python -X utf8 (Join-Path $repo 'demos\drive_car_simulator.py') $checkpoint
 RTX 3090 训练的单输出 Paddle 风格模型也可由同一服务加载。模型包指定 `200×66` 道路裁剪和 YUV 预处理，重训在第 24 轮早停并导出第 4 轮。沿用上面的 `$repo` 和 `$image`，停止正在监听 `4567` 的服务后，用以下命令切换到该权重。
 
 ```powershell
-$checkpoint = Join-Path $repo 'artifacts\automl-car-scheduled\run-20261206-155843-771669\results\best_model.npz'
+$checkpoint = Join-Path $repo 'artifacts\automl-car-scheduled\paddle-run-20261206-155843-771669\results\best_model.npz'
 python -X utf8 (Join-Path $repo 'demos\check_car_simulator.py') $checkpoint $image 4
 python -X utf8 (Join-Path $repo 'demos\drive_car_simulator.py') $checkpoint
 ```
+
+**整图通过**。用户在 Udacity 模拟器中实测，使用增强湖区数据的 Paddle Lake 模型第 3 轮权重完整通过整张地图。 [实测记录](../artifacts/automl-car-scheduled/paddle-lake-track-run-20261207-232438-645672/simulator_full_map_passed.md)
+
+**整图通过，容易压线**。用户在 Udacity 模拟器中实测，使用原 `data_merged` 数据集迁移训练的 ResNet34 第 2 轮权重完整通过整张地图，行驶时容易压线。 [实测记录](../artifacts/automl-car-scheduled/resnet34-transfer-run-20261207-232838-853943/simulator_full_map_passed.md)
+
+**分叉后出界**。用户在 Udacity 模拟器中实测，使用增强湖区数据训练的 ResNet18 第 8 轮权重经过分叉后出界。 [实测记录](../artifacts/automl-car-scheduled/resnet18/run-20261208-131051-106505/simulator_out_of_bounds.md)
+
+**整图通过，发生撞墙和踩线**。用户在 Udacity 模拟器中实测，使用增强湖区数据迁移训练的 ResNet34 第 4 轮权重完整通过整张地图，期间发生撞墙和踩线。 [实测记录](../artifacts/automl-car-scheduled/resnet34/run-20261208-114144-210711/simulator_full_map_passed.md)
 
 ## 历史 DonkeyCar 转向数据
 

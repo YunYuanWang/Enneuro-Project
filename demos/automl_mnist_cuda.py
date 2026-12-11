@@ -8,18 +8,15 @@ from datetime import datetime
 from math import isfinite
 from pathlib import Path
 
-import numpy as np
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "code"))
 
 from eneuro.agent import SearchSpace
 from eneuro.agent._profiling import add_profiling_arguments, profiling_from_args
 from eneuro.agent._cli import add_workflow_arguments, expert_reports_from_args, run_from_sources
-from eneuro.agent.mnist_cuda_executor import CudaMNISTExecutor
 from eneuro.agent.search import DEFAULT_GP_KERNEL, GP_KERNELS, SEARCH_STRATEGIES
 from eneuro.agent.timed_search import run_timed_search
-from train_mnist_three_way import load_mnist
+from eneuro.agent.trial_tools import TrialTools, build_mnist_executor
 
 
 def run(args: argparse.Namespace, *, record_progress: bool = False) -> int:
@@ -31,21 +28,13 @@ def run(args: argparse.Namespace, *, record_progress: bool = False) -> int:
     if args.trials is not None and args.trials < 1:
         raise ValueError("--trials 必须是正整数")
 
-    x_train, y_train, x_test, y_test = load_mnist(args.data)
-    development_samples = args.train_samples + args.val_samples
-    if development_samples > len(x_train) or args.test_samples > len(x_test):
-        raise ValueError(f"请求的样本数超过文件内容（训练分区 {len(x_train)}，测试分区 {len(x_test)}）")
-    split_rng = np.random.default_rng(args.split_seed)
-    dev_indices = split_rng.permutation(len(x_train))[:development_samples]
-    train_indices = dev_indices[:args.train_samples]
-    val_indices = dev_indices[args.train_samples:]
-    test_indices = split_rng.permutation(len(x_test))[:args.test_samples]
-    executor = CudaMNISTExecutor(
-        x_train[train_indices], y_train[train_indices],
-        x_train[val_indices], y_train[val_indices],
-        x_test[test_indices], y_test[test_indices],
+    executor_options = dict(
+        data=str(args.data.resolve()), train_samples=args.train_samples, val_samples=args.val_samples,
+        test_samples=args.test_samples, split_seed=args.split_seed,
         epochs=args.epochs, seed=args.seed, device_id=args.device_id, backend=args.backend,
     )
+    executor = build_mnist_executor(**executor_options)
+    tools = TrialTools("mnist", executor_options) if getattr(args, "trial_tools", False) else None
     space = SearchSpace(lr=(1e-4, 3e-2), batch_size=(64, 128, 256), optimizer=("adam", "sgd"))
     print(f"设备 {executor.device_name} | CUDA {executor.backend} | EnNeuro LeNet", flush=True)
     print(f"训练/验证/测试 {args.train_samples:,}/{args.val_samples:,}/{args.test_samples:,} | "
@@ -58,6 +47,7 @@ def run(args: argparse.Namespace, *, record_progress: bool = False) -> int:
         profiling=profiling_from_args(args),
         record_progress=record_progress,
         critic=getattr(args, "critic", False),
+        trial_tools=tools,
         trigger=getattr(args, "trigger", None),
         expert_reports=expert_reports_from_args(args),
         protocol={

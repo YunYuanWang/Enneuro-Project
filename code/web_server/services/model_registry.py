@@ -145,6 +145,9 @@ def build_model_from_config(config: dict) -> tuple[str, Layer]:
     else:
         raise ValueError("Config must have 'preset', 'type', or 'layers'")
 
+    if config.get("weight_init") is not None:
+        model.initialize_weights(config["weight_init"])
+
     model_id = str(uuid.uuid4())[:8]
     _model_store[model_id] = model
     _model_configs[model_id] = config

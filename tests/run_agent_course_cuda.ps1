@@ -2,7 +2,8 @@ param(
     [ValidateSet('all', 'mnist', 'car', 'donkeycar')][string]$Dataset = 'all',
     [string]$MnistData = 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\code\tests\testdata\MNIST_data\mnist.pkl',
     [string]$CarData = 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data',
-    [string]$DonkeyData = 'D:\Undergraduate\WZH\EnNeuro\Enneuro-Project\tests\test_donkey\data'
+    [string]$DonkeyData = 'D:\Undergraduate\WZH\EnNeuro\Enneuro-Project\tests\test_donkey\data',
+    [switch]$InProcess
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,12 +40,13 @@ Set-Content -LiteralPath $inbox -Value $message -Encoding utf8
 Set-Content -LiteralPath $snapshot -Value $message -Encoding utf8
 
 $selected = if ($Dataset -eq 'all') { @('mnist', 'car', 'donkeycar') } else { @($Dataset) }
+$workflow = if ($InProcess) { '--critic' } else { '--trial-tools' }
 Push-Location -LiteralPath $repo
 try {
     foreach ($name in $selected) {
         $dataArgs = $datasets[$name]
         $datasetOutput = Join-Path $output $name
-        python -u "demos/automl_${name}_cuda.py" @dataArgs --critic --trials 1 --epochs 1 --budget-minutes 2 `
+        python -u "demos/automl_${name}_cuda.py" @dataArgs $workflow --trials 1 --epochs 1 --budget-minutes 2 `
             --event-inbox $inbox --experiment-status $snapshot --event-polls 1 --event-max-runs 2 --output $datasetOutput
         if ($LASTEXITCODE -ne 0) { throw "Agent CUDA verification failed for $name. Output directory $output" }
 
@@ -57,6 +59,21 @@ try {
             $history.decision.status -ne 'passed' -or $report.critic.replay_completed_epochs -ne 1 -or
             !(Test-Path -LiteralPath $report.critic.active.checkpoint -PathType Leaf)) {
             throw "Expected verified candidate, replay, and outer test for $name. Report $reportPath"
+        }
+        if (!$InProcess) {
+            foreach ($attemptDir in @($history.evidence_dir, $history.replay.evidence_dir)) {
+                $evidence = Get-Content -Raw -LiteralPath (Join-Path $attemptDir 'evidence.json') | ConvertFrom-Json
+                if ($null -eq $evidence.exit_code -or $evidence.exit_code -ne 0 -or
+                    $evidence.evaluation.status -ne 'completed' -or $evidence.evaluation.epoch -ne 1 -or
+                    !$evidence.observed_protocol.dataset_version -or !$evidence.observed_protocol.split_fingerprint -or
+                    !(Test-Path -LiteralPath $evidence.checkpoint_manifest -PathType Leaf) -or
+                    @($evidence.resources).Count -ne 1 -or !$evidence.resources[0].pid) {
+                    throw "Missing worker, evaluation or checkpoint evidence for $name. Attempt $attemptDir"
+                }
+            }
+            if ($report.search.training_completed_epochs -ne 2 -or $report.total.completed_epochs -ne 3) {
+                throw "Training cost must include both attempts and outer refit. Report $reportPath"
+            }
         }
         Write-Output $reportPath
     }

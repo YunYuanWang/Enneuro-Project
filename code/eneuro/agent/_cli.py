@@ -32,6 +32,7 @@ def expert_reports_from_args(args: argparse.Namespace) -> dict[str, Path]:
 def add_workflow_arguments(parser: argparse.ArgumentParser) -> None:
     add_expert_arguments(parser)
     parser.add_argument("--critic", action="store_true", help="校验候选产物并在搜索预算内复现通过的候选")
+    parser.add_argument("--trial-tools", action="store_true", help="使用独立训练和评测子进程，并启用 Critic")
     parser.add_argument("--experiment-status", type=Path, help="定时读取外部实验的 JSON 状态快照")
     parser.add_argument("--event-inbox", type=Path, help="训练进程可追加事件的 JSONL 文件")
     parser.add_argument("--event-types", nargs="+", choices=("started", "anomaly", "threshold", "completed"),

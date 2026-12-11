@@ -8,7 +8,6 @@ import base64
 import json
 import logging
 import sys
-from functools import partial
 from math import isfinite
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +16,7 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL = ROOT / "artifacts" / "car_beyesian_full_20261110_005640" / "best_checkpoint.bin"
-SCHEDULED_MODEL = (ROOT / "artifacts" / "automl-car-scheduled" / "run-20261205-225110-859029"
+SCHEDULED_MODEL = (ROOT / "artifacts" / "automl-car-scheduled" / "resnet18-run-20261205-225110-859029"
                    / "results" / "best_model.npz")
 REFIT_DIR = ROOT / "artifacts" / "car_simulator_refit_100"
 REFIT_MODEL = REFIT_DIR / "checkpoint.bin"
@@ -97,7 +96,10 @@ class DriverModel:
         normalization = config["target_normalization"]
         self.means = [normalization[name]["mean"] for name in self.target_names]
         self.scales = [normalization[name]["scale"] for name in self.target_names]
-        self.preprocess = partial(preprocess_camera_image, preprocessing=config.get("preprocessing", "rgb"))
+        input_format = config.get("preprocessing", "rgb")
+        if input_format not in CAMERA_PREPROCESSORS:
+            raise ValueError(f"不支持的图像预处理方式：{input_format}")
+        self.preprocess = CAMERA_PREPROCESSORS[input_format]
         self.config = Config
         self.tensor = Tensor
         self.device = device

@@ -8,6 +8,7 @@ class LayerConfig(BaseModel):
 
 
 class BuildModelRequest(BaseModel):
+    weight_init: Optional[str] = None
     layers: Optional[list[LayerConfig]] = None
     preset: Optional[str] = None
 

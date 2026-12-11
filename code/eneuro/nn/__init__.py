@@ -1,4 +1,6 @@
-__all__ = []
+from . import init
+
+__all__ = ["init"]
 
 from . import module
 __all__.append('module')

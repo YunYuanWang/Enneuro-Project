@@ -12,6 +12,7 @@ try {
         tests/test_agent_automl.py tests/test_agent_search_strategies.py tests/test_agent_gp_kernels.py `
         tests/test_agent_event_sources.py tests/test_agent_critic.py `
         tests/test_agent_executor_evidence.py tests/test_agent_verified_workflow.py `
+        tests/test_agent_trial_tools.py tests/test_agent_training_restore.py `
         tests/test_agent_system_experts.py tests/test_agent_training_experts.py `
         tests/test_agent_benchmark_expert.py tests/test_agent_expert_workflow.py
     $testExitCode = $LASTEXITCODE

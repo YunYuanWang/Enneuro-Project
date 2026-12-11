@@ -5,7 +5,6 @@ from __future__ import annotations
 import csv
 import json
 from collections.abc import Callable, Mapping
-from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -114,7 +113,7 @@ class ExpertAdvisor:
             if (not {"data", "objective"} <= self.protocol.keys() or not isinstance(reference, Mapping)
                     or _comparison_key(reference) != _comparison_key(self.protocol)):
                 return "protocol_mismatch"
-            if not self._in_space(candidate):
+            if not self.space.contains(candidate):
                 return "outside_search_space"
             self._benchmark_candidate = candidate
             return "candidate_queued"
@@ -147,14 +146,6 @@ class ExpertAdvisor:
             self._follow_ups[expert] = recommendation
             return "follow_up_experiment"
         return "report_only"
-
-    def _in_space(self, candidate: dict) -> bool:
-        if candidate.keys() != {"lr", "batch_size", "optimizer"}:
-            return False
-        lr = candidate["lr"]
-        return (type(lr) in (float, int) and isfinite(lr) and self.space.lr[0] <= lr <= self.space.lr[1]
-                and type(candidate["batch_size"]) is int and candidate["batch_size"] in self.space.batch_size
-                and isinstance(candidate["optimizer"], str) and candidate["optimizer"] in self.space.optimizer)
 
     def choose(self, trial_id: int, proposed: dict, is_unseen: Callable[[Mapping], bool]) -> dict:
         candidate = proposed

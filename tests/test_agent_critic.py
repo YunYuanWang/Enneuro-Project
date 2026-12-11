@@ -82,9 +82,45 @@ def test_critic_preserves_early_stop_and_classifies_timeout_as_failure(tmp_path)
     assert critic.validate(pruned, evidence).status == "early_stop"
     assert critic.validate(pruned, None).status == "failed"
     timeout = TrialResult(float("inf"), status="timed_out", error="budget exceeded")
-    assert critic.validate(timeout, None).to_dict() == {
-        "status": "failed", "reason": "timed_out: budget exceeded", "checks": [], "details": {},
-    }
+    decision = critic.validate(timeout, None).to_dict()
+    assert decision["status"] == "failed"
+    assert decision["reason"] == "timed_out: budget exceeded"
+    assert decision["reason_code"] == "timed_out"
+    assert not decision["evidence_refs"]
+    assert "protocol.objective" in decision["unknowns"]
+
+
+def test_critic_requires_independent_protocol_evidence_and_retains_unknowns(tmp_path):
+    expected = {**PROTOCOL, "seed": 42}
+    evidence = _evidence(tmp_path / "candidate")
+    evidence = replace(evidence, unknowns=("temperature_c",))
+    result = TrialResult(0.2)
+
+    decision = TrialCritic(expected).validate(result, evidence)
+    assert decision.reason_code == "protocol_missing"
+    assert decision.details["fields"] == ["seed"]
+    assert decision.unknowns == ("protocol.seed", "temperature_c")
+    assert str(evidence.log) in decision.evidence_refs
+
+    critic = TrialCritic(expected, required_protocol_fields=("objective", "split"))
+    assert critic.validate(result, evidence).status == "passed"
+    assert "protocol.seed" in critic.validate(result, evidence).unknowns
+    drifted = replace(evidence, protocol={**evidence.protocol, "seed": 41})
+    assert critic.validate(result, drifted).reason_code == "protocol_mismatch"
+
+
+def test_critic_distinguishes_oom_from_device_pressure_and_worker_exit(tmp_path):
+    evidence = _evidence(tmp_path / "candidate", memory=0.98)
+    critic = TrialCritic(PROTOCOL)
+    assert critic.validate(TrialResult(0.2), evidence).reason_code == "memory_limit"
+
+    failed = TrialResult(float("inf"), status="failed", error="worker stopped")
+    exited = replace(evidence, exit_code=5)
+    decision = critic.validate(failed, exited)
+    assert decision.reason_code == "process_exit"
+    assert decision.details["exit_code"] == 5
+    assert critic.validate(TrialResult(0.2), exited).reason_code == "process_exit"
+    assert critic.validate(failed, replace(exited, failure_code="oom")).reason_code == "oom"
 
 
 def test_critic_compares_same_configuration_replay_with_tolerance(tmp_path):
@@ -100,6 +136,13 @@ def test_critic_compares_same_configuration_replay_with_tolerance(tmp_path):
     verdict = TrialCritic(PROTOCOL).compare(original_result, evidence, repeated_result, repeated)
     assert verdict.status == "failed"
     assert "outside tolerance" in verdict.reason
+    assert verdict.reason_code == "replay_mismatch"
+    assert str(evidence.log) in verdict.evidence_refs
+    assert str(repeated.log) in verdict.evidence_refs
+    timeout = TrialResult(float("inf"), status="timed_out")
+    verdict = TrialCritic(PROTOCOL).compare(original_result, evidence, timeout, repeated)
+    assert verdict.reason_code == "timed_out"
+    assert verdict.details["attempt"] == "replay"
 
 
 def test_critic_detects_mismatched_final_curve_and_nonfinite_result_metrics(tmp_path):

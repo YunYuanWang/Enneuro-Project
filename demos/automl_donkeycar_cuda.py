@@ -17,6 +17,7 @@ from eneuro.agent._cli import add_workflow_arguments, expert_reports_from_args, 
 from eneuro.agent.donkeycar_executor import DonkeyCarSteeringExecutor
 from eneuro.agent.search import DEFAULT_GP_KERNEL, GP_KERNELS, SEARCH_STRATEGIES
 from eneuro.agent.timed_search import run_timed_search
+from eneuro.agent.trial_tools import TrialTools
 
 
 def main() -> int:
@@ -56,11 +57,13 @@ def main() -> int:
 
 
 def run(args: argparse.Namespace, *, record_progress: bool = False) -> int:
-    executor = DonkeyCarSteeringExecutor(
-        args.data_dir, device="cuda", backend="cupy", device_id=args.device_id, seed=args.seed,
+    executor_options = dict(
+        data_dir=str(args.data_dir.resolve()), device="cuda", backend="cupy", device_id=args.device_id, seed=args.seed,
         epochs=args.epochs, refit_epochs=args.refit_epochs, image_size=(args.image_width, args.image_height),
         max_samples=args.max_samples,
     )
+    executor = DonkeyCarSteeringExecutor(**executor_options)
+    tools = TrialTools("donkey", executor_options) if getattr(args, "trial_tools", False) else None
     device_name = executor.device_name
     print(f"设备 {device_name} | CUDA CuPy | EnNeuro ResNet18 单目标转向角回归", flush=True)
     print(f"数据目录 {executor.data_dir}", flush=True)
@@ -80,6 +83,7 @@ def run(args: argparse.Namespace, *, record_progress: bool = False) -> int:
         pruner=getattr(args, "pruner", "none"),
         record_progress=record_progress,
         critic=getattr(args, "critic", False),
+        trial_tools=tools,
         trigger=getattr(args, "trigger", None),
         expert_reports=expert_reports_from_args(args),
         protocol={

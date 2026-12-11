@@ -6,6 +6,7 @@ try:
     has_cupy = True
 except ImportError:
     has_cupy = False
+from . import init
 from ..base import functions as F
 from .._nvtx import nvtx_range
 from ..base import *
@@ -81,6 +82,31 @@ class Layer:
             else:
                 yield obj
 
+    def initialize_weights(self, weight_init):
+        """Reset trainable weights once per layer, including pending lazy layers.
+
+        Call before training. Biases, normalization state and frozen weights are
+        untouched. A shared layer is visited only once.
+        """
+        name = init.normalize(weight_init)
+        seen = set()
+
+        def visit(layer):
+            if id(layer) in seen:
+                return
+            seen.add(id(layer))
+            if isinstance(layer, (Linear, Conv2d, Deconv2d)) and layer.W.requires_grad:
+                layer.weight_init = name
+                if layer.W.data is not None:
+                    layer._init_W(get_array_module(layer.W.data))
+            for key in sorted(layer._params):
+                child = getattr(layer, key)
+                if isinstance(child, Layer):
+                    visit(child)
+
+        visit(self)
+        return self
+
     def cleargrads(self):
         for param in self.params():
             param.cleargrad()
@@ -119,12 +145,13 @@ class Layer:
 #layer类中已设置参数管理功能，后续layer只需要定义参数即可自动支持参数管理
 
 class Linear(Layer):
-    def __init__(self, out_size, nobias=False, dtype='float32', in_size=None):
+    def __init__(self, out_size, nobias=False, dtype='float32', in_size=None, *, weight_init=None):
         super().__init__()
         self.in_size = in_size
         self.out_size = out_size
         self.dtype = dtype
 
+        self.weight_init = init.normalize(weight_init)
         self.W = Parameter(None, name='W')
         if self.in_size is not None:
             xp = np
@@ -151,11 +178,8 @@ class Linear(Layer):
 
     def _init_W(self, xp):
         I, O = self.in_size, self.out_size
-        # Keep the scale in the requested dtype. A float64 scale promotes
-        # float32 weights to float64 and bypasses the CUDA C fast-route kernels.
-        scale = xp.sqrt(xp.asarray(1 / I, dtype=self.dtype))
-        W_data = xp.random.randn(I, O).astype(self.dtype) * scale
-        self.W.data = W_data
+        self.W.data = init.make_weight(xp, (I, O), self.dtype, self.weight_init,
+                                       fan_in=I, fan_out=O)
 
     def forward(self, inputs):
         inputs = inputs.to(self.device)
@@ -170,7 +194,7 @@ class Linear(Layer):
 class Conv2d(Layer):
     def __init__(self, out_channels, kernel_size, stride=1,
                  pad=0, nobias=False, dtype='float32', in_channels=None, visualize=False, 
-                 groups=1, depthwise=False, dilation=1):
+                 groups=1, depthwise=False, dilation=1, *, weight_init=None):
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -195,6 +219,7 @@ class Conv2d(Layer):
             if in_channels is not None:
                 assert in_channels % groups == 0, "in_channels must be divisible by groups"
 
+        self.weight_init = init.normalize(weight_init)
         self.W = Parameter(None, name='W')
         if in_channels is not None:
             xp = np
@@ -210,51 +235,29 @@ class Conv2d(Layer):
     def _init_W(self, xp):
         C, OC = self.in_channels, self.out_channels
         KH, KW = pair(self.kernel_size)
-        
-        if self.depthwise:
-            # 深度可分离卷积的权重形状: (OC, 1, KH, KW)
-            scale = xp.sqrt(xp.asarray(1 / (C * KH * KW), dtype=self.dtype))
-            W_data = xp.random.randn(OC, 1, KH, KW).astype(self.dtype) * scale
-        else:
-            # 普通卷积或分组卷积的权重形状: (OC, C//groups, KH, KW)
-            scale = xp.sqrt(xp.asarray(1 / ((C // self.groups) * KH * KW), dtype=self.dtype))
-            W_data = xp.random.randn(OC, C // self.groups, KH, KW).astype(self.dtype) * scale
-        
-        self.W.data = W_data
+        channels = C // self.groups
+        # The legacy depthwise scale used all input channels.
+        fan_in = C if self.depthwise and self.weight_init == "default" else channels
+        self.W.data = init.make_weight(
+            xp, (OC, channels, KH, KW), self.dtype, self.weight_init,
+            fan_in=fan_in * KH * KW, fan_out=(OC // self.groups) * KH * KW,
+        )
 
-    def forward(self, inputs):
-        inputs = inputs.to(self.device)
-
+    def _ensure_weight(self, inputs):
         if self.W.data is None:
             self.in_channels = inputs.shape[1]
             self._init_W(get_array_module(inputs.data))
 
+    def forward(self, inputs):
+        inputs = inputs.to(self.device)
+        self._ensure_weight(inputs)
+
         if self.depthwise:
-            # 深度可分离卷积: 先进行逐通道卷积，再进行1x1卷积
-            # 逐通道卷积
+            # Grouped convolution already emits all channels of the multiplier.
             y = depthwise_conv2d(
-                inputs, self.W, None,
-                stride=self.stride,
-                pad=self.pad,
-                dilation=self.dilation,
-                visualize=self.visualize
+                inputs, self.W, self.b, stride=self.stride, pad=self.pad,
+                dilation=self.dilation, visualize=self.visualize,
             )
-            # 1x1卷积
-            if self.channel_multiplier > 1:
-                xp = np
-                if has_cupy and self.device in ['cuda', 'gpu']:
-                    xp = cp
-                # 创建1x1卷积核
-                C = self.in_channels
-                OC = self.out_channels
-                w_shape = (OC, C, 1, 1)
-                scale = xp.sqrt(1 / C)
-                w_data = xp.random.randn(*w_shape).astype(self.dtype) * scale
-                w = Parameter(w_data, name='W_1x1')
-                y = conv2d(y, w, self.b, stride=1, pad=0, visualize=self.visualize)
-            else:
-                if self.b is not None:
-                    y += self.b.reshape(1, -1, 1, 1)
         elif self.groups > 1:
             # 分组卷积
             y = grouped_conv2d(
@@ -278,7 +281,7 @@ class Conv2d(Layer):
 # 转置卷积层
 class Deconv2d(Layer):
     def __init__(self, out_channels, kernel_size, stride=1,
-                 pad=0, dilation=1, nobias=False, dtype='float32', in_channels=None, visualize=False):
+                 pad=0, dilation=1, nobias=False, dtype='float32', in_channels=None, visualize=False, *, weight_init=None):
   
         super().__init__()
         self.in_channels = in_channels
@@ -290,6 +293,7 @@ class Deconv2d(Layer):
         self.dtype = dtype
         self.visualize = visualize
 
+        self.weight_init = init.normalize(weight_init)
         self.W = Parameter(None, name='W')
         if in_channels is not None:
             xp = np
@@ -305,9 +309,15 @@ class Deconv2d(Layer):
     def _init_W(self, xp):
         C, OC = self.in_channels, self.out_channels
         KH, KW = pair(self.kernel_size)
-        scale = xp.sqrt(1 / (C * KH * KW))
-        W_data = xp.random.randn(C, OC, KH, KW).astype(self.dtype) * scale
-        self.W.data = W_data
+        if self.weight_init == "default":
+            # Deconv2d historically took the square root before the dtype cast.
+            scale = xp.sqrt(1 / (C * KH * KW))
+            self.W.data = xp.random.randn(C, OC, KH, KW).astype(self.dtype) * scale
+            return
+        self.W.data = init.make_weight(
+            xp, (C, OC, KH, KW), self.dtype, self.weight_init,
+            fan_in=C * KH * KW, fan_out=OC * KH * KW,
+        )
 
     def forward(self, x):
         x = x.to(self.device)
@@ -400,14 +410,15 @@ class BatchNorm2d(Layer):
 class FusedConvReLU(Layer):
     def __init__(self, out_channels, kernel_size, stride=1, pad=0, 
                  nobias=False, dtype='float32', in_channels=None, visualize=False, 
-                 groups=1, depthwise=False, dilation=1):
+                 groups=1, depthwise=False, dilation=1, *, weight_init=None):
         super().__init__()
         self.conv = Conv2d(out_channels, kernel_size, stride, pad, 
                  nobias, dtype, in_channels, visualize, 
-                 groups, depthwise, dilation)
+                 groups, depthwise, dilation, weight_init=weight_init)
 
     def forward(self, inputs):
         inputs = inputs.to(self.device)
+        self.conv._ensure_weight(inputs)
         if self.conv.depthwise:
             # 深度可分离卷积: 先进行逐通道卷积，再进行1x1卷积
             print("Warning: Not supported fusion (depthwise conv). Using not fused function.")
@@ -430,16 +441,17 @@ class FusedConvBNReLU(Layer):
     def __init__(self, out_channels, kernel_size, stride=1, pad=0, 
                  nobias=False, dtype='float32', in_channels=None, visualize=False, 
                  groups=1, depthwise=False, dilation=1,
-                 momentum=0.9, eps=1e-5):
+                 momentum=0.9, eps=1e-5, *, weight_init=None):
         super().__init__()
         self.conv = Conv2d(out_channels, kernel_size, stride, pad, 
                  nobias, dtype, in_channels, visualize, 
-                 groups, depthwise, dilation)
+                 groups, depthwise, dilation, weight_init=weight_init)
         self.bn = BatchNorm2d(out_channels, momentum, eps)
         self.visualize = visualize
 
     def forward(self, inputs):
         inputs = inputs.to(self.device)
+        self.conv._ensure_weight(inputs)
         if self.conv.depthwise:
             # 深度可分离卷积: 先进行逐通道卷积，再进行1x1卷积
             print("Warning: Not supported fusion (depthwise conv). Using not fused function.")
@@ -564,12 +576,14 @@ class Module(Layer,StateDict):
 
 
 class Sequential(Module):
-    def __init__(self, *layers):
+    def __init__(self, *layers, weight_init=None):
         super().__init__()
         self.layers = []
         for i, layer in enumerate(layers):
             setattr(self, 'l' + str(i), layer)
             self.layers.append(layer)
+        if weight_init is not None:
+            self.initialize_weights(weight_init)
 
     def __setattr__(self, name, value):
         super().__setattr__(name, value)
@@ -587,13 +601,13 @@ class Sequential(Module):
 
 #多层感知机
 class MLP(Module):
-    def __init__(self, fc_output_sizes, activation=sigmoid):
+    def __init__(self, fc_output_sizes, activation=sigmoid, *, weight_init=None):
         super().__init__()
         self.activation = activation
         self.layers = []
 
         for i, out_size in enumerate(fc_output_sizes):
-            layer = Linear(out_size)
+            layer = Linear(out_size, weight_init=weight_init)
             setattr(self, 'l' + str(i), layer)
             self.layers.append(layer)
 
@@ -606,18 +620,18 @@ class MLP(Module):
 
 #简单的卷积模型
 class CNNWithPooling(Module):
-    def __init__(self, in_channels=3, num_classes=10):
+    def __init__(self, in_channels=3, num_classes=10, *, weight_init=None):
       
         super().__init__()
         self.layers = []
         
         # 卷积层部分
         layers = [
-            Conv2d(in_channels=in_channels,out_channels=32, kernel_size=3, pad=1),  # 卷积层
+            Conv2d(in_channels=in_channels,out_channels=32, kernel_size=3, pad=1, weight_init=weight_init),  # 卷积层
             relu,                   # 激活函数
             F.Pooling(kernel_size=2,stride=2),        # 池化层
             
-            Conv2d(out_channels=64, kernel_size=3, pad=1),
+            Conv2d(out_channels=64, kernel_size=3, pad=1, weight_init=weight_init),
             relu,
             F.Pooling(kernel_size=2,stride=2),
        
@@ -626,11 +640,11 @@ class CNNWithPooling(Module):
         # 全连接层部分
         fc_layers = [
             flatten,
-            Linear(128),
+            Linear(128, weight_init=weight_init),
             relu,
-            Linear(64),
+            Linear(64, weight_init=weight_init),
             sigmoid,                # Sigmoid激活
-            Linear(num_classes),
+            Linear(num_classes, weight_init=weight_init),
             softmax              # Softmax输出
         ]
         
@@ -649,15 +663,15 @@ class CNNWithPooling(Module):
         return inputs
 
 class ResidualBlock(Module):
-    def __init__(self, in_channels, out_channels, stride=1, downsample=False):
+    def __init__(self, in_channels, out_channels, stride=1, downsample=False, *, weight_init=None):
         super().__init__()
-        self.conv1 = Conv2d(out_channels, kernel_size=3, stride=stride, pad=1)
+        self.conv1 = Conv2d(out_channels, kernel_size=3, stride=stride, pad=1, weight_init=weight_init)
         self.bn1 = BatchNorm(out_channels)
         self.relu = relu
-        self.conv2 = Conv2d(out_channels, kernel_size=3, stride=1, pad=1)
+        self.conv2 = Conv2d(out_channels, kernel_size=3, stride=1, pad=1, weight_init=weight_init)
         self.bn2 = BatchNorm(out_channels)
         if downsample:
-            self.conv3 = Conv2d(out_channels, kernel_size=1, stride=stride, in_channels=in_channels)
+            self.conv3 = Conv2d(out_channels, kernel_size=1, stride=stride, in_channels=in_channels, weight_init=weight_init)
         else:
             self.conv3 = None
         self.downsample = downsample
@@ -681,16 +695,16 @@ class LeNet(Module):
     这里支持自定义 in_channels 和 num_classes。
     输入尺寸建议 ≥ 16×16。
     """
-    def __init__(self, in_channels=1, num_classes=10):
+    def __init__(self, in_channels=1, num_classes=10, *, weight_init=None):
         super().__init__()
         self.in_channels = in_channels
         self.num_classes = num_classes
 
-        self.conv1 = Conv2d(6,  kernel_size=5, pad=2, in_channels=in_channels)
-        self.conv2 = Conv2d(16, kernel_size=5, pad=0)
-        self.fc1   = Linear(120)
-        self.fc2   = Linear(84)
-        self.fc3   = Linear(num_classes)
+        self.conv1 = Conv2d(6,  kernel_size=5, pad=2, in_channels=in_channels, weight_init=weight_init)
+        self.conv2 = Conv2d(16, kernel_size=5, pad=0, weight_init=weight_init)
+        self.fc1   = Linear(120, weight_init=weight_init)
+        self.fc2   = Linear(84, weight_init=weight_init)
+        self.fc3   = Linear(num_classes, weight_init=weight_init)
 
     def forward(self, x):
         x = x.to(self.device)
@@ -710,21 +724,21 @@ class AlexNet(Module):
       - 全连接层缩减至 1024，保持参数量合理
     推荐输入尺寸：64×64 及以上以充分体现分层特征提取。
     """
-    def __init__(self, in_channels=3, num_classes=10):
+    def __init__(self, in_channels=3, num_classes=10, *, weight_init=None):
         super().__init__()
         self.in_channels = in_channels
         self.num_classes = num_classes
 
         # 特征提取
-        self.conv1 = Conv2d(64,  kernel_size=3, stride=1, pad=1, in_channels=in_channels)
-        self.conv2 = Conv2d(192, kernel_size=3, pad=1)
-        self.conv3 = Conv2d(384, kernel_size=3, pad=1)
-        self.conv4 = Conv2d(256, kernel_size=3, pad=1)
-        self.conv5 = Conv2d(256, kernel_size=3, pad=1)
+        self.conv1 = Conv2d(64,  kernel_size=3, stride=1, pad=1, in_channels=in_channels, weight_init=weight_init)
+        self.conv2 = Conv2d(192, kernel_size=3, pad=1, weight_init=weight_init)
+        self.conv3 = Conv2d(384, kernel_size=3, pad=1, weight_init=weight_init)
+        self.conv4 = Conv2d(256, kernel_size=3, pad=1, weight_init=weight_init)
+        self.conv5 = Conv2d(256, kernel_size=3, pad=1, weight_init=weight_init)
         # 全连接
-        self.fc1 = Linear(1024)
-        self.fc2 = Linear(512)
-        self.fc3 = Linear(num_classes)
+        self.fc1 = Linear(1024, weight_init=weight_init)
+        self.fc2 = Linear(512, weight_init=weight_init)
+        self.fc3 = Linear(num_classes, weight_init=weight_init)
 
     def forward(self, x):
         x = x.to(self.device)
@@ -753,7 +767,7 @@ class VGG(Module):
         'VGG16': [64, 64, 'M', 128, 128, 'M', 256, 256, 256, 'M', 512, 512, 512, 'M', 512, 512, 512, 'M'],
     }
 
-    def __init__(self, cfg='VGG11', in_channels=3, num_classes=10):
+    def __init__(self, cfg='VGG11', in_channels=3, num_classes=10, *, weight_init=None):
         super().__init__()
         self.cfg_name   = cfg
         self.in_channels = in_channels
@@ -766,15 +780,15 @@ class VGG(Module):
             if v == 'M':
                 self._conv_layers.append(('pool', None))
             else:
-                conv = Conv2d(v, kernel_size=3, pad=1, in_channels=c_in)
+                conv = Conv2d(v, kernel_size=3, pad=1, in_channels=c_in, weight_init=weight_init)
                 bn   = BatchNorm2d(v)
                 setattr(self, f'conv_{i}', conv)
                 setattr(self, f'bn_{i}',   bn)
                 self._conv_layers.append(('conv_bn_relu', (f'conv_{i}', f'bn_{i}')))
                 c_in = v
 
-        self.fc1 = Linear(512)
-        self.fc2 = Linear(num_classes)
+        self.fc1 = Linear(512, weight_init=weight_init)
+        self.fc2 = Linear(num_classes, weight_init=weight_init)
 
     def forward(self, x):
         x = x.to(self.device)
@@ -795,32 +809,32 @@ class ResNet18(Module):
     适配小输入（如 32×32）：首层改用 3×3 卷积（stride=1），去掉 MaxPool，
     全局平均池化替代固定大小全连接展平。
     """
-    def __init__(self, in_channels=3, num_classes=10):
+    def __init__(self, in_channels=3, num_classes=10, *, weight_init=None):
         super().__init__()
         self.in_channels = in_channels
         self.num_classes = num_classes
 
         # stem（小输入适配：3×3 conv + stride=1，无 MaxPool）
-        self.stem_conv = Conv2d(64, kernel_size=3, stride=1, pad=1, in_channels=in_channels)
+        self.stem_conv = Conv2d(64, kernel_size=3, stride=1, pad=1, in_channels=in_channels, weight_init=weight_init)
         self.stem_bn   = BatchNorm2d(64)
 
         # layer1: 2 × ResBlock(64→64, stride=1)
-        self.l1a = ResidualBlock(64,  64,  stride=1, downsample=False)
-        self.l1b = ResidualBlock(64,  64,  stride=1, downsample=False)
+        self.l1a = ResidualBlock(64,  64,  stride=1, downsample=False, weight_init=weight_init)
+        self.l1b = ResidualBlock(64,  64,  stride=1, downsample=False, weight_init=weight_init)
 
         # layer2: 2 × ResBlock(64→128, stride=2)
-        self.l2a = ResidualBlock(64,  128, stride=2, downsample=True)
-        self.l2b = ResidualBlock(128, 128, stride=1, downsample=False)
+        self.l2a = ResidualBlock(64,  128, stride=2, downsample=True, weight_init=weight_init)
+        self.l2b = ResidualBlock(128, 128, stride=1, downsample=False, weight_init=weight_init)
 
         # layer3: 2 × ResBlock(128→256, stride=2)
-        self.l3a = ResidualBlock(128, 256, stride=2, downsample=True)
-        self.l3b = ResidualBlock(256, 256, stride=1, downsample=False)
+        self.l3a = ResidualBlock(128, 256, stride=2, downsample=True, weight_init=weight_init)
+        self.l3b = ResidualBlock(256, 256, stride=1, downsample=False, weight_init=weight_init)
 
         # layer4: 2 × ResBlock(256→512, stride=2)
-        self.l4a = ResidualBlock(256, 512, stride=2, downsample=True)
-        self.l4b = ResidualBlock(512, 512, stride=1, downsample=False)
+        self.l4a = ResidualBlock(256, 512, stride=2, downsample=True, weight_init=weight_init)
+        self.l4b = ResidualBlock(512, 512, stride=1, downsample=False, weight_init=weight_init)
 
-        self.fc = Linear(num_classes)
+        self.fc = Linear(num_classes, weight_init=weight_init)
 
     def forward(self, x):
         x = x.to(self.device)

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import random
 import time
 from collections.abc import Callable
@@ -27,6 +28,14 @@ from ..profiling import current_profile
 from ..profiling.cuda import cuda_device_name
 from ._profiling import profile_span
 from .protocol import TrialResult
+from .training_metrics import gradient_norm
+from .training_state import (
+    checkpoint_context,
+    file_sha256,
+    load_training_checkpoint,
+    validate_resume_paths,
+    write_training_state,
+)
 
 DRIVING_TARGETS = ("steering", "throttle", "brake", "speed")
 CAR_MODEL_NAMES = {
@@ -72,8 +81,48 @@ class _NonFiniteTrial(ValueError):
     epochs_completed: int = 0
 
 
+def _model_generators(layer):
+    from eneuro.nn.module import Layer
+
+    rng = getattr(layer, "rng", None)
+    if isinstance(rng, np.random.Generator):
+        yield "", rng
+    for name in sorted(layer._params):
+        child = getattr(layer, name)
+        if isinstance(child, Layer):
+            for key, value in _model_generators(child):
+                yield f"{name}/{key}" if key else name, value
+
+
+def _vehicle_generators(model, dataset):
+    rngs = {f"model/{name}": rng for name, rng in _model_generators(model)}
+    if dataset.rng is not None:
+        rngs["augmentation"] = dataset.rng
+    return rngs
+
+
+def _vehicle_rng_state(rngs) -> dict:
+    np_state = list(np.random.get_state())
+    np_state[1] = np_state[1].tolist()
+    return {
+        "numpy": np_state, "python": random.getstate(),
+        "generators": {name: rng.bit_generator.state for name, rng in rngs.items()},
+    }
+
+
+def _restore_vehicle_rng(rngs, saved: dict) -> None:
+    if set(saved["generators"]) != rngs.keys():
+        raise ValueError("checkpoint random generators differ from the vehicle training setup")
+    for name, rng in rngs.items():
+        rng.bit_generator.state = saved["generators"][name]
+    kind, keys, position, has_gaussian, gaussian = saved["numpy"]
+    np.random.set_state((kind, np.asarray(keys, dtype=np.uint32), position, has_gaussian, gaussian))
+    version, state, next_gaussian = saved["python"]
+    random.setstate((version, tuple(state), next_gaussian))
+
+
 def preprocess_camera_image(encoded_image: bytes, image_size: tuple[int, int], *,
-                            preprocessing: str = "rgb") -> np.ndarray:
+                            preprocessing: str = "rgb", road_crop: bool = False) -> np.ndarray:
     """将摄像头图像解码为指定模型使用的 CHW、float32 输入。"""
     if not encoded_image:
         raise ValueError("摄像头图像为空")
@@ -94,6 +143,12 @@ def preprocess_camera_image(encoded_image: bytes, image_size: tuple[int, int], *
         return np.asarray(road, dtype=np.float32).transpose(2, 0, 1) / 127.5 - 1.0
     if preprocessing != "rgb":
         raise ValueError(f"不支持的车载图像预处理：{preprocessing}")
+    if road_crop:
+        # 将 160 像素高的模拟器画面中 60:135 的道路区域等比例映射到其他尺寸。
+        height = image.shape[0]
+        top = height * 60 // 160
+        bottom = max(height * 135 // 160, top + 1)
+        image = image[top:bottom]
     image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
     image = cv2.resize(image, image_size, interpolation=cv2.INTER_AREA)
     return np.asarray(image, dtype=np.float32).transpose(2, 0, 1) / 255.0
@@ -485,11 +540,7 @@ class CarBehavioralCloningExecutor:
     def initialization(self):
         if self.init_model is None:
             return None
-        digest = sha256()
-        with self.init_model.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return {"file": self.init_model.name, "sha256": digest.hexdigest()}
+        return {"file": self.init_model.name, "sha256": file_sha256(self.init_model)}
 
     def split_metadata(self) -> dict[str, Any]:
         rows, train, val, test = self._splits
@@ -533,10 +584,28 @@ class CarBehavioralCloningExecutor:
     def target_normalization(self) -> dict | None:
         return self._normalized_targets[1]
 
+    @cached_property
+    def _input_identity(self) -> tuple[str, str]:
+        rows, _, val, test = self._splits
+        dataset = sha256()
+        for row in rows:
+            path = row["image_path"]
+            stat = path.stat()
+            item = (path.relative_to(self.data_dir).as_posix(), stat.st_size, stat.st_mtime_ns,
+                    row["group"], row.get("camera"), row.get("targets", (row["steering"],)))
+            dataset.update(json.dumps(item, ensure_ascii=False).encode("utf-8") + b"\n")
+        if self.select_center_steering:
+            val, test = ([i for i in split if rows[i]["camera"] == "center"] for split in (val, test))
+        splits = json.dumps([self._training_indices, val, test], separators=(",", ":")).encode("utf-8")
+        version = dataset.hexdigest()
+        return version, sha256(dataset.digest() + splits).hexdigest()
+
     def verification_protocol(self) -> dict[str, Any]:
         """报告执行器实际使用的划分、回归口径与训练设置。"""
+        dataset_version, split_fingerprint = self._input_identity
         return {
             "data": str(self.data_dir), "splits": self.split_metadata(),
+            "dataset_version": dataset_version, "split_fingerprint": split_fingerprint,
             "model": self.model_name, "device": self.device_name,
             "device_id": self.device_id, "backend": "numpy" if self.device == "cpu" else self.backend,
             "image_size": list(self.image_size),
@@ -545,15 +614,18 @@ class CarBehavioralCloningExecutor:
             "camera_correction": self.camera_correction,
             "objective": f"val_{self.selection_metric}", "test_metric": f"test_{self.selection_metric}",
             "target_names": list(self.target_names), "target_normalization": self.target_normalization(),
-            **({"initialization": self.initialization, "preprocessing": self.preprocessing}
-               if self.init_model is not None else {}),
+            "preprocessing": self.preprocessing, "augmentation": STEERING_AUGMENTATION if self.augment else None,
+            "scoring_cameras": ["center"] if self.select_center_steering else list(self.cameras),
+            "turn_weight": self.turn_weight, "turn_threshold": self.turn_threshold,
+            **({"initialization": self.initialization} if self.init_model is not None else {}),
             **({"train_stride": self.train_stride} if self.train_stride > 1 else {}),
         }
 
     def execute(self, config: Mapping[str, Any], *, deadline: float | None = None,
                 on_epoch: Callable[[int, float, float | None], None] | None = None,
                 report_progress: Callable[[int, float], bool] | None = None,
-                checkpoint: str | Path | None = None) -> TrialResult:
+                checkpoint: str | Path | None = None, resume_from: str | Path | None = None,
+                on_epoch_metrics: Callable[[int, dict], None] | None = None) -> TrialResult:
         """执行车辆回归试验，超时或发散的结果不参与排名。"""
         try:
             _check_deadline(deadline)
@@ -561,7 +633,8 @@ class CarBehavioralCloningExecutor:
             with self._device_scope():
                 metrics = self._fit_and_score(
                     config, self._training_indices, val, "val", epochs=self.epochs, deadline=deadline, on_epoch=on_epoch,
-                    report_progress=report_progress, checkpoint=checkpoint,
+                    report_progress=report_progress, checkpoint=checkpoint, resume_from=resume_from,
+                    on_epoch_metrics=on_epoch_metrics,
                 )
             if metrics["epochs_completed"] < self.epochs:
                 return TrialResult(float("inf"), metrics, status="pruned")
@@ -570,7 +643,8 @@ class CarBehavioralCloningExecutor:
             return TrialResult(float("inf"), {"epochs_completed": exc.epochs_completed},
                                status="timed_out", error=str(exc))
         except _NonFiniteTrial as exc:
-            return TrialResult(float("inf"), {"epochs_completed": exc.epochs_completed},
+            return TrialResult(float("inf"), {"epochs_completed": exc.epochs_completed,
+                                              "failure_code": "nonfinite_metric"},
                                status="failed", error=str(exc))
         except Exception as exc:
             if deadline is not None:
@@ -582,10 +656,20 @@ class CarBehavioralCloningExecutor:
     def execute_with_progress(self, config: Mapping[str, Any], report_progress: Callable[[int, float], bool], *,
                               deadline: float | None = None,
                               on_epoch: Callable[[int, float, float | None], None] | None = None,
-                              checkpoint: str | Path | None = None) -> TrialResult:
+                              checkpoint: str | Path | None = None,
+                              resume_from: str | Path | None = None,
+                              on_epoch_metrics: Callable[[int, dict], None] | None = None) -> TrialResult:
         """在每轮结束时上报完整验证集的 MSE，并在下一轮开始前处理剪枝。"""
         return self.execute(config, deadline=deadline, on_epoch=on_epoch,
-                            report_progress=report_progress, checkpoint=checkpoint)
+                            report_progress=report_progress, checkpoint=checkpoint, resume_from=resume_from,
+                            on_epoch_metrics=on_epoch_metrics)
+
+    def evaluate_checkpoint(self, config: Mapping[str, Any], checkpoint: str | Path, *,
+                            deadline: float | None = None) -> dict[str, Any]:
+        """Score a trained candidate with the same inner evaluation recipe."""
+        with self._device_scope():
+            return self._fit_and_score(config, self._training_indices, self._splits[2], "val",
+                                       epochs=self.epochs, deadline=deadline, evaluate_from=checkpoint)
 
     def evaluate_final(self, config: Mapping[str, Any], *,
                        on_epoch: Callable[[int, float, float | None], None] | None = None,
@@ -611,7 +695,9 @@ class CarBehavioralCloningExecutor:
                        score_indices: list[int], split: str, *, epochs: int, deadline: float | None = None,
                        on_epoch=None, checkpoint: str | Path | None = None,
                        report_progress: Callable[[int, float], bool] | None = None,
-                       refit_validation: list[int] | None = None) -> dict[str, Any]:
+                       refit_validation: list[int] | None = None,
+                       resume_from: str | Path | None = None, evaluate_from: str | Path | None = None,
+                       on_epoch_metrics: Callable[[int, dict], None] | None = None) -> dict[str, Any]:
         from eneuro.base import Config, as_Tensor
         from eneuro.data import DataLoader
         from eneuro.nn.loss import meanSquaredError
@@ -619,6 +705,7 @@ class CarBehavioralCloningExecutor:
         from eneuro.train.trainer import Trainer
         from eneuro.utils.serializer import Serializer
 
+        validate_resume_paths(checkpoint, resume_from)
         # 同一评估对的所有配置共享训练种子，控制初始化和样本顺序。
         np.random.seed(self.seed)
         random.seed(self.seed)
@@ -744,9 +831,23 @@ class CarBehavioralCloningExecutor:
         def save_checkpoint(epoch):
             with profile_span(profile, "automl.checkpoint"):
                 Serializer.save_checkpoint_binary(model, optimizer, epoch, checkpoint, model_config=model_metadata())
+                if split == "val":
+                    write_training_state(checkpoint, epoch, context, _vehicle_rng_state(rngs))
 
         epochs = max(1, epochs)
         epochs_completed = 0
+        if resume_from is not None or evaluate_from is not None or (split == "val" and checkpoint is not None):
+            context = checkpoint_context(config, self.verification_protocol())
+            rngs = _vehicle_generators(model, train_ds)
+        if evaluate_from is not None:
+            state = load_training_checkpoint(evaluate_from, model, optimizer, context)
+            mse, mae, per_target, objective = score(score_loader, score_weights, split)
+            return {"objective": objective, "epoch": state["epoch"], "val_mse": mse,
+                    "val_mae": mae, "val_per_target": per_target, "val_samples": len(score_indices)}
+        if resume_from is not None:
+            state = load_training_checkpoint(resume_from, model, optimizer, context, before_epoch=epochs)
+            _restore_vehicle_rng(rngs, state["rng"])
+            epochs_completed = state["epoch"]
         train_mse_by_epoch = []
         refit_scores = []
         selected_epoch = None
@@ -757,7 +858,7 @@ class CarBehavioralCloningExecutor:
         scores = None
         validate_each_epoch = report_progress is not None or (split == "val" and checkpoint is not None)
         try:
-            for epoch in range(1, epochs + 1):
+            for epoch in range(epochs_completed + 1, epochs + 1):
                 _check_deadline(deadline)
                 trainer._epoch = epoch - 1
                 train_mse, _ = trainer._one_step(train_loader, batch_size=batch_size,
@@ -768,6 +869,11 @@ class CarBehavioralCloningExecutor:
                 if not isfinite(train_mse):
                     raise _NonFiniteTrial("车辆训练损失出现非有限值")
                 train_mse_by_epoch.append(train_mse)
+                if on_epoch_metrics is not None:
+                    norm = gradient_norm(params.values())
+                    if norm is not None and not isfinite(norm):
+                        raise _NonFiniteTrial("车辆训练梯度范数出现非有限值")
+                    on_epoch_metrics(epoch, {"gradient_norm": norm})
                 if validate_each_epoch:
                     scores = score(score_loader, score_weights, split)
                     if on_epoch is not None:

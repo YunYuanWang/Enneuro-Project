@@ -78,7 +78,11 @@ class _SequentialSearch:
         """生成下一组配置并记录决策事件。"""
         tid = self._current_trial + 1 if trial_id is None else int(trial_id)
         config = self._next_config()
-        if self.expert_advisor is not None:
+        select_candidate = getattr(self.executor, "select_candidate", None)
+        retry = select_candidate(tid, config, self._is_unseen) if select_candidate is not None else None
+        if retry is not None:
+            config = retry
+        elif self.expert_advisor is not None:
             config = self.expert_advisor.choose(tid, config, self._is_unseen)
         self._seen_configs.add(self._config_key(config))
         self._current_config, self._current_trial = config, tid
@@ -162,16 +166,18 @@ class _SequentialSearch:
                 with profile_phase(profile, "automl.trial", trial_id=tid, seed=self.seed,
                                    searcher=type(self).__name__, config=config):
                     if self._record_progress:
-                        raw = cast(ProgressExecutor, self.executor).execute_with_progress(config, report_progress)
+                        execute_trial = getattr(self.executor, "execute_trial", None)
+                        if execute_trial is None:
+                            raw = cast(ProgressExecutor, self.executor).execute_with_progress(config, report_progress)
+                        else:
+                            raw = execute_trial(config, report_progress, trial_id=tid)
                     else:
                         raw = self.executor.execute(config) if hasattr(self.executor, "execute") else self.executor(config)
                     result = raw if isinstance(raw, TrialResult) else TrialResult(float(raw["objective"]), dict(raw))
                     if self._record_progress:
-                        if progress_error is not None:
-                            if result.status == "timed_out":
-                                result = TrialResult(float("inf"), status="timed_out", error=result.error)
-                            else:
-                                result = TrialResult(float("inf"), status="failed", error=progress_error)
+                        if progress_error is not None and result.status in {"completed", "pruned"}:
+                            result = TrialResult(float("inf"), {"failure_code": "nonfinite_metric"},
+                                                 status="failed", error=progress_error)
                         elif result.status == "completed" and (decision is not None or last_epoch != self._max_epochs):
                             raise ValueError("completed trial did not finish the reported epoch budget")
                         elif result.status == "pruned" and decision is None:

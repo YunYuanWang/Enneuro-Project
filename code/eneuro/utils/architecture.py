@@ -203,6 +203,8 @@ def _describe(model):
         params = {field: getattr(model, field) for field in _FIELDS[kind]}
         if kind in (nn.Linear, nn.Conv2d, nn.Deconv2d):
             params.update(nobias=model.b is None, dtype=np.dtype(model.dtype).name)
+            if model.weight_init != "default":
+                params["weight_init"] = model.weight_init
         elif isinstance(model, (nn.BatchNorm, nn.BatchNorm2d)):
             params["dtype"] = model.gamma.data.dtype.name
         return _config(name, **params)
@@ -240,7 +242,19 @@ def _describe(model):
     raise ValueError(f"Unsupported model architecture: {name}")
 
 
-def build_model(config, *, defer_weights=False):
+def build_model(config, *, defer_weights=False, weight_init=None):
+    """Reconstruct a model, optionally overriding all trainable weight schemes."""
+    model = _build_model(config, defer_weights=defer_weights)
+    if weight_init is None:
+        weight_init = config.get("weight_init")
+    if weight_init is not None:
+        if not isinstance(model, nn.Layer):
+            raise ValueError("weight_init requires a layer or model")
+        model.initialize_weights(weight_init)
+    return model
+
+
+def _build_model(config, *, defer_weights=False):
     """Build a fresh model/operation from its config, including nested sequences."""
     if not isinstance(config, dict):
         raise ValueError("Model config must be an object")

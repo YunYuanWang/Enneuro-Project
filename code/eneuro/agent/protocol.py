@@ -53,6 +53,16 @@ class SearchSpace:
             "optimizer": str(rng.choice(self.optimizer)),
         }
 
+    def contains(self, config: Mapping[str, Any]) -> bool:
+        if config.keys() != {"lr", "batch_size", "optimizer"}:
+            return False
+        lr = config["lr"]
+        batch_size = config["batch_size"]
+        optimizer = config["optimizer"]
+        return (type(lr) in (int, float) and self.lr[0] <= lr <= self.lr[1]
+                and type(batch_size) is int and batch_size in self.batch_size
+                and isinstance(optimizer, str) and optimizer in self.optimizer)
+
 
 @dataclass
 class TrialResult:

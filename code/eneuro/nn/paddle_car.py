@@ -43,11 +43,11 @@ class Dropout(Layer):
         return x * mask
 
 
-def build_paddle_car(seed: int = 0):
+def build_paddle_car(seed: int = 0, *, weight_init=None):
     layers = []
     for channels, kernel, stride in ((24, 5, 2), (36, 5, 2), (48, 5, 2), (64, 3, 1), (64, 3, 1)):
         layers.extend((Conv2d(channels, kernel, stride=stride), elu))
     layers.extend((Dropout(seed=seed), F.flatten))
     for units in (100, 50, 10):
         layers.extend((Linear(units), elu))
-    return Sequential(*layers, Linear(1))
+    return Sequential(*layers, Linear(1), weight_init=weight_init)

@@ -14,25 +14,25 @@ class ResNet18Regressor(Module):
     (N, out_features)。预测值的单位和范围由调用方的目标变换决定。
     """
 
-    def __init__(self, out_features: int = 1):
+    def __init__(self, out_features: int = 1, *, weight_init=None):
         super().__init__()
         if out_features < 1:
             raise ValueError("out_features must be positive")
 
-        self.conv1 = Conv2d(64, kernel_size=7, stride=2, pad=3, in_channels=3)
+        self.conv1 = Conv2d(64, kernel_size=7, stride=2, pad=3, in_channels=3, weight_init=weight_init)
         self.bn1 = BatchNorm(64)
-        self.layer1 = self._make_layer(64, 64, stride=1)
-        self.layer2 = self._make_layer(64, 128, stride=2)
-        self.layer3 = self._make_layer(128, 256, stride=2)
-        self.layer4 = self._make_layer(256, 512, stride=2)
-        self.fc = Linear(out_features)
+        self.layer1 = self._make_layer(64, 64, stride=1, weight_init=weight_init)
+        self.layer2 = self._make_layer(64, 128, stride=2, weight_init=weight_init)
+        self.layer3 = self._make_layer(128, 256, stride=2, weight_init=weight_init)
+        self.layer4 = self._make_layer(256, 512, stride=2, weight_init=weight_init)
+        self.fc = Linear(out_features, weight_init=weight_init)
 
     @staticmethod
-    def _make_layer(in_channels: int, out_channels: int, *, stride: int) -> Sequential:
+    def _make_layer(in_channels: int, out_channels: int, *, stride: int, weight_init) -> Sequential:
         downsample = stride != 1 or in_channels != out_channels
         return Sequential(
-            ResidualBlock(in_channels, out_channels, stride=stride, downsample=downsample),
-            ResidualBlock(out_channels, out_channels, stride=1, downsample=False),
+            ResidualBlock(in_channels, out_channels, stride=stride, downsample=downsample, weight_init=weight_init),
+            ResidualBlock(out_channels, out_channels, stride=1, downsample=False, weight_init=weight_init),
         )
 
     def forward(self, x):

@@ -117,7 +117,8 @@ def run_timed_search(executor, space: SearchSpace, *, budget_s: float, trials: i
                      pruner: str | MedianPruner = "none", record_progress: bool = False,
                      critic: TrialCritic | bool = False, trigger: ExperimentEvent | None = None,
                      expert_reports: Mapping[str, str | Path] | None = None,
-                     resume_report: Path | None = None, checkpoint_search: bool = False) -> int:
+                     resume_report: Path | None = None, checkpoint_search: bool = False,
+                     trial_tools=None) -> int:
     """执行限时搜索，记录右连续阶梯曲线并独立重训获胜配置。"""
     if not isfinite(budget_s) or budget_s <= 0:
         raise ValueError("--budget-minutes 必须是正数")
@@ -127,6 +128,7 @@ def run_timed_search(executor, space: SearchSpace, *, budget_s: float, trials: i
     if strategy == "beyesian":
         _validate_gp_kernel(gp_kernel)
     policy = resolve_pruner(pruner)
+    critic = critic or trial_tools is not None
     previous = None
     if resume_report is not None:
         if trigger is not None:
@@ -134,10 +136,20 @@ def run_timed_search(executor, space: SearchSpace, *, budget_s: float, trials: i
         previous = _load_resume_report(resume_report, protocol, strategy, seed, gp_kernel,
                                        budget_s, trials, policy)
         if (bool(critic) != ("critic" in previous) or bool(expert_reports) != ("experts" in previous)
+                or (trial_tools is not None) != previous.get("critic", {}).get("trial_tools", False)
                 or "trigger" in previous):
             raise ValueError("the verification and expert workflow must match the saved search")
+    expected_protocol = protocol
     if critic is True:
-        critic = TrialCritic(protocol)
+        observe_protocol = getattr(executor, "verification_protocol", None)
+        reference = observe_protocol() if observe_protocol is not None else {}
+        expected_protocol = {**reference, **protocol}
+        required = tuple(reference) if trial_tools is not None or "dataset_version" in reference else ()
+        critic = TrialCritic(expected_protocol, required_protocol_fields=required)
+    if previous is not None and critic:
+        saved_protocol = previous["critic"].get("expected_protocol")
+        if saved_protocol is not None and saved_protocol != json.loads(json.dumps(expected_protocol)):
+            raise ValueError("the evidence protocol differs from the saved search")
     max_epochs = pruning_epochs(executor) if record_progress or policy is not None or critic else None
 
     # 在计时前检查绘图依赖，运行后始终使用无窗口的 SVG 后端。
@@ -160,6 +172,7 @@ def run_timed_search(executor, space: SearchSpace, *, budget_s: float, trials: i
             strategy=strategy, gp_kernel=gp_kernel, search_method=search_method, profile=profile,
             pruner=policy, max_epochs=max_epochs, critic=critic, trigger=trigger, expert_reports=expert_reports,
             previous=previous, resume_report=resume_report, checkpoint_search=checkpoint_search,
+            expected_protocol=expected_protocol, trial_tools=trial_tools,
         )
     if owned:
         report["profiling"] = profile_reference(profile, completed=True)
@@ -193,7 +206,7 @@ def _load_resume_report(path, protocol, strategy, seed, gp_kernel, budget_s, tri
 def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protocol, matplotlib_version,
                       plot_ylabel, format_validation, format_epoch_validation, format_test,
                       strategy, gp_kernel, search_method, profile, pruner, max_epochs, critic, trigger, expert_reports,
-                      previous, resume_report, checkpoint_search):
+                      previous, resume_report, checkpoint_search, expected_protocol, trial_tools):
     interrupted = fatal_error = False
     with (output / "events.jsonl").open("w", encoding="utf-8") as stream:
         elapsed_before = previous["search"]["elapsed_s"] if previous else 0.0
@@ -206,17 +219,19 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
         advisor = ExpertAdvisor(expert_reports, protocol, space, logger) if expert_reports else None
         verification = None
         if critic:
-            verification = TrialVerification(critic, executor, output, protocol, logger, deadline, on_epoch)
+            verification = TrialVerification(critic, executor, output, expected_protocol, logger, deadline, on_epoch,
+                                             space=space, tools=trial_tools)
 
-        def execute(config, report_progress=None) -> TrialResult:
+        def execute(config, report_progress=None, *, trial_id=None) -> TrialResult:
             nonlocal fatal_error
             if verification is not None:
                 try:
-                    result = verification.execute(config, report_progress)
+                    result = verification.execute(config, report_progress, trial_id=trial_id)
                 except OSError:
                     # Archiving candidate evidence is part of the verification contract.
                     fatal_error = True
                     raise
+                fatal_error = verification.stop_run and result.status != "timed_out"
                 if result.status == "completed":
                     result.metrics["completion_elapsed_s"] = time.perf_counter() - start
                 return result
@@ -243,6 +258,9 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
         search_executor = execute
         if max_epochs is not None:
             search_executor = SimpleNamespace(epochs=max_epochs, execute=execute, execute_with_progress=execute)
+        if verification is not None:
+            search_executor.execute_trial = execute
+            search_executor.select_candidate = verification.select_candidate
         agent = create_search(
             strategy, search_executor, space, n_trials=trials, seed=seed, logger=logger,
             pruner=pruner if pruner is not None else "none", gp_kernel=gp_kernel,
@@ -256,9 +274,12 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
                 for application in previous_experts.get("applications", ()):
                     proposals.setdefault(application["trial_id"], application["proposed"])
                 advisor.restore_summary(previous_experts, retained)
+            for event in previous["events"]:
+                if event["event"] == "requeue" and event["trial_id"] < retained:
+                    proposals[event["trial_id"]] = event["payload"]["proposed"]
             agent.restore_trials(previous["trials"], proposals=proposals)
             if verification is not None:
-                verification.restore(previous["critic"], retained)
+                verification.restore(previous["critic"])
             logger.restore_events(previous["events"], retained)
             logger.emit("resume", retained_trials=retained, source=str(resume_report))
             print(f"恢复 {retained} 组试验结果 | 之前已用 {elapsed_before:.1f}s | 从试验 {retained + 1} 开始",
@@ -279,7 +300,8 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
             logger.on_feedback = save_progress
             save_progress()
         try:
-            search = agent.run(should_stop=lambda: time.perf_counter() >= deadline or fatal_error, trigger=trigger)
+            search = agent.run(should_stop=lambda: time.perf_counter() >= deadline or fatal_error
+                               or (verification is not None and verification.stop_run), trigger=trigger)
         except KeyboardInterrupt:
             interrupted = True
             search = agent.result()
@@ -289,7 +311,7 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
         stop_reason = "interrupted"
     elif fatal_error:
         stop_reason = "trial_failed"
-    elif search_elapsed >= budget_s:
+    elif search_elapsed >= budget_s or (verification is not None and verification.stop_run):
         stop_reason = "time_budget"
     else:
         stop_reason = "trial_limit"
@@ -330,7 +352,9 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
     ]
     if completed_epochs or max_epochs is not None:
         report["search"]["completed_epochs"] = sum(completed_epochs)
-        report["total"]["completed_epochs"] = sum(completed_epochs)
+        replay_epochs = report.get("critic", {}).get("replay_completed_epochs", 0)
+        report["search"]["training_completed_epochs"] = sum(completed_epochs) + replay_epochs
+        report["total"]["completed_epochs"] = report["search"]["training_completed_epochs"]
     report_path = output / "report.json"
 
     _write_report(report_path, report)
@@ -372,7 +396,7 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
             outer.setdefault("epochs_completed", refit_epochs_completed)
         report["total"]["elapsed_s"] = search_elapsed + outer["elapsed_s"]
         if "completed_epochs" in report["search"] and "epochs_completed" in outer:
-            report["total"]["completed_epochs"] = report["search"]["completed_epochs"] + outer["epochs_completed"]
+            report["total"]["completed_epochs"] = report["search"]["training_completed_epochs"] + outer["epochs_completed"]
         else:
             report["total"].pop("completed_epochs", None)
         if profile is not None:
