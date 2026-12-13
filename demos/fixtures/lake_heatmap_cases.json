@@ -1,0 +1,128 @@
+[
+  {
+    "scene": "bridge",
+    "row": 11852,
+    "phase": "Original · bridge entry",
+    "image": "IMG/center_2026_12_02_13_28_52_913.jpg",
+    "source": "original_shared_holdout"
+  },
+  {
+    "scene": "bridge",
+    "row": 11872,
+    "phase": "Original · on bridge",
+    "image": "IMG/center_2026_12_02_13_28_54_968.jpg",
+    "source": "original_shared_holdout"
+  },
+  {
+    "scene": "bridge",
+    "row": 11886,
+    "phase": "Original · bridge exit",
+    "image": "IMG/center_2026_12_02_13_28_56_411.jpg",
+    "source": "original_shared_holdout"
+  },
+  {
+    "scene": "bridge",
+    "row": 14097,
+    "phase": "Lake · bridge entry",
+    "image": "IMG/lake_bridge_03_center_002277.jpg",
+    "source": "lake_bridge_03_holdout"
+  },
+  {
+    "scene": "bridge",
+    "row": 14126,
+    "phase": "Lake · on bridge",
+    "image": "IMG/lake_bridge_03_center_002306.jpg",
+    "source": "lake_bridge_03_holdout"
+  },
+  {
+    "scene": "bridge",
+    "row": 14150,
+    "phase": "Lake · bridge exit",
+    "image": "IMG/lake_bridge_03_center_002330.jpg",
+    "source": "lake_bridge_03_holdout"
+  },
+  {
+    "scene": "fork",
+    "row": 11914,
+    "phase": "Original · left entry",
+    "image": "IMG/center_2026_12_02_13_28_59_294.jpg",
+    "source": "original_shared_holdout"
+  },
+  {
+    "scene": "fork",
+    "row": 11942,
+    "phase": "Original · dirt fork",
+    "image": "IMG/center_2026_12_02_13_29_02_159.jpg",
+    "source": "original_shared_holdout"
+  },
+  {
+    "scene": "fork",
+    "row": 11946,
+    "phase": "Original · curb",
+    "image": "IMG/center_2026_12_02_13_29_02_569.jpg",
+    "source": "original_shared_holdout"
+  },
+  {
+    "scene": "fork",
+    "row": 14175,
+    "phase": "Lake · left entry",
+    "image": "IMG/lake_bridge_03_center_002378.jpg",
+    "source": "lake_bridge_03_holdout"
+  },
+  {
+    "scene": "fork",
+    "row": 14206,
+    "phase": "Lake · dirt fork",
+    "image": "IMG/lake_bridge_03_center_002424.jpg",
+    "source": "lake_bridge_03_holdout"
+  },
+  {
+    "scene": "fork",
+    "row": 14218,
+    "phase": "Lake · curb",
+    "image": "IMG/lake_bridge_03_center_002436.jpg",
+    "source": "lake_bridge_03_holdout"
+  },
+  {
+    "scene": "right_turn",
+    "row": 12018,
+    "phase": "Original · right entry",
+    "image": "IMG/center_2026_12_02_13_29_10_003.jpg",
+    "source": "original_shared_holdout"
+  },
+  {
+    "scene": "right_turn",
+    "row": 12042,
+    "phase": "Original · right bend",
+    "image": "IMG/center_2026_12_02_13_29_12_453.jpg",
+    "source": "original_shared_holdout"
+  },
+  {
+    "scene": "right_turn",
+    "row": 12054,
+    "phase": "Original · strong right",
+    "image": "IMG/center_2026_12_02_13_29_13_680.jpg",
+    "source": "original_shared_holdout"
+  },
+  {
+    "scene": "right_turn",
+    "row": 14295,
+    "phase": "Lake · right entry",
+    "image": "IMG/lake_bridge_03_center_002593.jpg",
+    "source": "lake_bridge_03_holdout"
+  },
+  {
+    "scene": "right_turn",
+    "row": 14322,
+    "phase": "Lake · right bend",
+    "image": "IMG/lake_bridge_03_center_002620.jpg",
+    "source": "lake_bridge_03_holdout"
+  },
+  {
+    "scene": "right_turn",
+    "row": 14339,
+    "phase": "Lake · right apex",
+    "image": "IMG/lake_bridge_03_center_002645.jpg",
+    "source": "lake_bridge_03_holdout"
+  }
+]

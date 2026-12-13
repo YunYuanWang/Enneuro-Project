@@ -216,3 +216,86 @@ def test_empty_outputs_skip_raw_launches():
     assert cuda.pow_forward(x, 2).shape == x.shape
     assert cuda.global_average_pool_forward(x).shape == (0, 2, 1, 1)
     assert cuda.launch_counts() == {}
+
+
+@pytest.mark.skipif(not _gpu_available(), reason="CUDA/NVRTC unavailable")
+@pytest.mark.parametrize("kernel,stride,pad", [
+    ((5, 3), (1, 2), (2, 0)),
+    ((2, 2), (3, 3), (1, 2)),  # Some input pixels have no contributions.
+])
+def test_fused_patch_transforms_on_strided_views(kernel, stride, pad):
+    from eneuro.base.functions import col2im_array, im2col_array
+
+    rng = np.random.default_rng(91)
+    image = rng.standard_normal((3, 2, 9, 11)).astype(np.float32)
+    gpu_image = cp.asarray(image)[:, :, :, ::-1]
+    patches = im2col_array(image[:, :, :, ::-1], kernel, stride, pad, False)
+    actual = cuda._vectorized_im2col(gpu_image, kernel, stride, pad)
+    np.testing.assert_array_equal(actual.get(), patches)
+    # Distinct values at each window position catch indexing errors. A
+    # reversed, transposed view exercises signed strides in the gather.
+    grads = rng.standard_normal(patches.shape[::-1]).astype(np.float32)
+    gpu_col = cp.asarray(grads).T[..., ::-1]
+    expected = col2im_array(grads.T[..., ::-1], image.shape, kernel, stride, pad, False)
+    result = cuda._vectorized_col2im(gpu_col, image.shape, kernel, stride, pad)
+    np.testing.assert_array_equal(result.get(), expected)
+    assert cuda.launch_counts() == {"im2col_f32": 1, "col2im_f32": 1}
+
+
+@pytest.mark.skipif(not _gpu_available(), reason="CUDA/NVRTC unavailable")
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_large_conv_patch_fusion_matches_split_path(monkeypatch, dtype):
+    rng = np.random.default_rng(18)
+    x = cp.asarray(rng.normal(size=(4, 2, 24, 24)).astype(dtype))
+    w = cp.asarray(rng.normal(size=(5, 2, 3, 3)).astype(dtype))
+    b = cp.asarray(rng.normal(size=5).astype(dtype))
+    gy = cp.asarray(rng.normal(size=(4, 5, 24, 24)).astype(dtype))
+
+    def run(fused):
+        monkeypatch.setattr(cuda, "_FUSE_PATCH_TRANSFORMS", fused)
+        y = cuda.conv2d_forward(x, w, b, pad=1)
+        return (y, *cuda.conv2d_backward(gy, x, w, b, pad=1))
+
+    expected = run(False)
+    cuda.launch_counts(reset=True)
+    actual = run(True)
+    for output, reference in zip(actual, expected):
+        cp.testing.assert_allclose(output, reference, atol=2e-4, rtol=2e-4)
+        assert output.dtype == reference.dtype
+    counts = cuda.launch_counts()
+    if dtype == np.float32:
+        assert counts.get("im2col_f32") == 2
+        assert counts.get("col2im_f32") == 1
+    else:
+        assert not counts
+
+
+@pytest.mark.skipif(not _gpu_available(), reason="CUDA/NVRTC unavailable")
+@pytest.mark.parametrize("batch", [0, 4])
+def test_large_pool_patch_fusion_through_autograd(monkeypatch, batch):
+    from eneuro.base import Tensor, pooling
+
+    rng = np.random.default_rng(19)
+    shape = (batch, 2, 24, 24)
+    # Integer-valued float inputs produce ties and patches where zero-padding wins.
+    image = cp.asarray(rng.integers(-2, 2, size=shape).astype(np.float32))
+    upstream = cp.asarray(rng.integers(-3, 4, size=shape).astype(np.float32))
+
+    def run(backend, fused):
+        cuda.launch_counts(reset=True)
+        monkeypatch.setattr(cuda, "_FUSE_PATCH_TRANSFORMS", fused)
+        x = Tensor(image, device="cuda")
+        y = pooling(x, kernel_size=3, stride=1, pad=1, backend=backend)
+        y.grad = Tensor(upstream, device="cuda")
+        y.backward()
+        return (y.data, y.creator.indexes, x.grad.data), cuda.launch_counts()
+
+    reference, counts = run("cupy", True)  # Explicit CuPy under global rawmodule.
+    assert counts == {}
+    split, counts = run("cuda_c", False)
+    assert counts == {}
+    actual, counts = run("cuda_c", True)
+    assert counts == ({"im2col_f32": 1, "col2im_f32": 1} if batch else {})
+    for expected, before, after in zip(reference, split, actual):
+        cp.testing.assert_array_equal(before, expected)
+        cp.testing.assert_array_equal(after, expected)

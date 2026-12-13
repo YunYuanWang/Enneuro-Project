@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import sys
 from math import isclose, isfinite
 from pathlib import Path
 
@@ -13,18 +12,13 @@ import cv2
 import matplotlib
 import numpy as np
 
-from drive_car_simulator import ROOT, DriverModel
+from car_steering_cam import DIRECTIONS, SteeringCAM, attribution_model, overlay
+from drive_car_simulator import ROOT
 
 matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 
-sys.path.insert(0, str(ROOT / "code"))
-from eneuro.agent.car_executor import preprocess_paddle_camera_image
 from eneuro.base import Config, Tensor
-from eneuro.explainability import GradCAM
-from eneuro.nn.module import FrozenBackbone
-from eneuro.nn.resnet18_regression import ResNet18Regressor
-from eneuro.utils.serializer import Serializer
 
 
 RUNS = (
@@ -36,7 +30,6 @@ RUNS = (
     ("Paddle 1207", "paddle-run-20261207-112520-446100"),
 )
 SCENES = {"bridge": "Stone bridge", "fork": "Bridge exit / dirt fork", "right_turn": "Right turn"}
-DIRECTIONS = {"left": -1, "right": 1}
 
 
 def read_frames(data_dir: Path, selection: Path):
@@ -63,82 +56,36 @@ def read_frames(data_dir: Path, selection: Path):
     return frames
 
 
-def attribution_model(driver, checkpoint):
-    if driver.preprocess is preprocess_paddle_camera_image:
-        # The simulator replaces ELU with a forward-only function. The package
-        # decoder restores the equivalent native differentiable implementation.
-        model = Serializer.load_model(checkpoint, device=driver.device)
-        return model, model, model.l4, "l4 (conv3)", True
-    model = driver.model
-    frozen_backbone = getattr(model, "l0", None)
-    if isinstance(frozen_backbone, FrozenBackbone):
-        backbone = frozen_backbone.backbone
-
-        def forward(x):
-            # Keep the backbone parameters and test-mode statistics intact.
-            # Invoke it directly here to record gradients inside the frozen stem.
-            return model.l1(backbone(x))
-
-        return model, forward, backbone.get_layer("layers.5.3.bn2"), "stage2.block4.bn2", False
-    if isinstance(model, ResNet18Regressor):
-        return model, model, model.layer2.layers[-1].bn2, "stage2.block2.bn2", False
-    raise ValueError(f"No Grad-CAM target defined for {checkpoint}")
-
-
 def collect_maps(frames, models_dir, device, runs=RUNS):
     maps, summaries, model_metadata = {}, [], []
     for name, run in runs:
         checkpoint = models_dir / run / "results" / "best_model.npz"
-        driver = DriverModel(checkpoint, device=device)
-        model, forward, target, target_name, road_crop = attribution_model(driver, checkpoint)
+        explainer = SteeringCAM(checkpoint, device)
+        driver = explainer.driver
         run_key = "__".join(Path(run).parts)
-        index = driver.target_names.index("steering")
+        index = explainer.index
         scale, mean = driver.scales[index], driver.means[index]
-        # Two targets share the same location and semantics across all models.
-        gradcams = {
-            name: GradCAM(lambda x, sign=sign: forward(x) * sign, target)
-            for name, sign in DIRECTIONS.items()
-        }
         for frame in frames:
             pixels = driver.preprocess(frame["jpeg"], driver.image_size)[None, ...]
             deployed = driver.predict(frame["jpeg"])["steering"]
             with Config.test_mode(), Config.no_grad():
-                output = forward(Tensor(pixels, device=device)).to("cpu").data
+                output = explainer.forward(Tensor(pixels, device=device)).to("cpu").data
                 steering = float(output[0, index]) * scale + mean
             if not isfinite(steering) or not isclose(steering, deployed, abs_tol=1e-5):
                 raise ValueError(f"Grad-CAM forward disagrees with the simulator for {run} row {frame['row']}")
 
             keys = {}
-            for direction, gradcam in gradcams.items():
-                try:
-                    with Config.test_mode():
-                        cam = gradcam.generate(Tensor(pixels.copy(), device=device, requires_grad=True),
-                                               class_idx=index)
-                finally:
-                    model.cleargrads()
-                if cam.ndim != 2 or cam.size == 0 or not np.all(np.isfinite(cam)):
-                    raise ValueError(f"Invalid heatmap for {run}, row {frame['row']}, direction {direction}")
+            for direction in DIRECTIONS:
+                cam = explainer.heatmap(pixels, direction)
                 key = f"{run_key}__{frame['row']}__{direction}"
                 maps[key] = cam
                 keys[direction] = key
             summaries.append({"row": frame["row"], "run": run, "steering": steering, "maps": keys})
         model_metadata.append({"name": name, "run": run, "checkpoint": str(checkpoint), "epoch": driver.epoch,
-                               "image_size": list(driver.image_size), "target_layer": target_name,
-                               "road_crop": road_crop, "heatmap_size": list(cam.shape)})
+                               "image_size": list(driver.image_size), "target_layer": explainer.target_name,
+                               "road_crop": explainer.road_crop, "heatmap_size": list(cam.shape)})
         print(f"{name}: epoch {driver.epoch}, {len(frames)} frames, CAM {cam.shape}", flush=True)
     return maps, summaries, model_metadata
-
-
-def overlay(bgr, heatmap, road_crop):
-    height, width = bgr.shape[:2]
-    top = height * 60 // 160 if road_crop else 0
-    bottom = max(height * 135 // 160, top + 1) if road_crop else height
-    intensity = cv2.resize(heatmap, (width, bottom - top), interpolation=cv2.INTER_LINEAR)
-    color = cv2.applyColorMap(np.uint8(np.clip(intensity, 0, 1) * 255), cv2.COLORMAP_INFERNO)
-    opacity = (0.72 * intensity)[..., None]
-    result = bgr.copy()
-    result[top:bottom] = np.uint8((1 - opacity) * bgr[top:bottom] + opacity * color)
-    return cv2.cvtColor(result, cv2.COLOR_BGR2RGB)
 
 
 def render_scene(output_dir, frames, scene, direction, maps, results, models):

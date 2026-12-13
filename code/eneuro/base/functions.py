@@ -1484,7 +1484,7 @@ class Conv2d(Function):
         self._fw_workspace_version = None
         return gx, gW, gb
 
-    def im2col_conv2d_forward(self, x, W, b):
+    def im2col_conv2d_forward(self, x, W, b, *, patch_extractor=im2col_array):
         """
         使用im2col方法实现卷积的前向传播。
 
@@ -1509,7 +1509,7 @@ class Conv2d(Function):
         xp = get_array_module(W_data)
 
         # 使用指定的xp模块执行im2col，确保所有操作在同一个设备上
-        col = im2col_array(x, (KH, KW), self.stride, self.pad, to_matrix=False, dilation=self.dilation, xp=xp)
+        col = patch_extractor(x, (KH, KW), self.stride, self.pad, to_matrix=False, dilation=self.dilation, xp=xp)
         y = xp.tensordot(col, W_data, ((1, 2, 3), (1, 2, 3)))
         if b is not None:
             y += b.data if isinstance(b, Tensor) else b

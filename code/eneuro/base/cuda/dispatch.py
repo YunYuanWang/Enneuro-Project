@@ -33,6 +33,9 @@ _RAW_REFERENCE_CONV_OUTPUT = int(os.environ.get("ENNEURO_RAW_REFERENCE_CONV_OUTP
 _RAW_CUSTOM_ELEMENTWISE_MAX_SIZE = int(
     os.environ.get("ENNEURO_RAW_CUSTOM_ELEMENTWISE_MAX_SIZE", "4096")
 )
+# The A/B benchmark switches only the transforms formerly implemented by
+# CuPy slice loops. Small native operators use the same paths in both arms.
+_FUSE_PATCH_TRANSFORMS = True
 
 _KERNEL_SOURCE_PATH = Path(__file__).with_name("sources") / "kernels.cu"
 # RawModule 与 DLL 从同一份 kernels.cu 读取设备代码，避免两条路线的
@@ -249,11 +252,45 @@ def im2col_forward(x,kernel,stride=1,pad=0,dilation=1,to_matrix=True):
     # 每个线程负责一个 (N,OH,OW,C,KH,KW) 位置；越界采样按当前框架约定填 0。
     kh,kw=(int(kernel),int(kernel)) if np.isscalar(kernel) else tuple(map(int,kernel)); sh,sw=(int(stride),int(stride)) if np.isscalar(stride) else tuple(map(int,stride)); ph,pw=(int(pad),int(pad)) if np.isscalar(pad) else tuple(map(int,pad)); dh,dw=(int(dilation),int(dilation)) if np.isscalar(dilation) else tuple(map(int,dilation))
     n,c,h,w=map(int,x.shape); oh=(h+2*ph-dh*(kh-1)-1)//sh+1; ow=(w+2*pw-dw*(kw-1)-1)//sw+1
-    if not _raw_enabled() or x.dtype != cp.float32:
+    if (not _raw_enabled() or x.dtype != cp.float32 or min(kh, kw, sh, sw, dh, dw) <= 0
+            or min(ph, pw, oh, ow) < 0):
         from ..functions import im2col_array
         return im2col_array(x,(kh,kw),(sh,sw),(ph,pw),to_matrix=to_matrix,dilation=(dh,dw),xp=cp)
     col=cp.empty((n*oh*ow,c*kh*kw),dtype=x.dtype); _call("im2col_f32",(cp.ascontiguousarray(x),col,n,c,h,w,kh,kw,oh,ow,sh,sw,ph,pw,dh,dw),col.size)
     return col if to_matrix else col.reshape(n,oh,ow,c,kh,kw).transpose(0,3,4,5,1,2)
+
+
+def _can_fuse_patches(x):
+    return (_FUSE_PATCH_TRANSFORMS and x.size > 0
+            and x.dtype == cp.float32 and _raw_enabled())
+
+
+def _vectorized_im2col(x, kernel, stride, pad, to_matrix=False, dilation=(1, 1), xp=None):
+    if _can_fuse_patches(x):
+        return im2col_forward(x, kernel, stride, pad, dilation, to_matrix)
+    from ..functions import im2col_array
+    return im2col_array(x, kernel, stride, pad, to_matrix, dilation, xp=xp)
+
+
+def _vectorized_col2im(col, img_shape, kernel, stride, pad):
+    from ..functions import col2im_array, pair
+
+    n, c, h, w = img_shape
+    kh, kw = pair(kernel)
+    sh, sw = pair(stride)
+    ph, pw = pair(pad)
+    if (not _can_fuse_patches(col) or col.ndim != 6 or col.shape[:4] != (n, c, kh, kw)
+            or min(sh, sw, kh, kw) <= 0 or min(ph, pw) < 0):
+        return col2im_array(col, img_shape, kernel, stride, pad, to_matrix=False)
+
+    oh, ow = col.shape[-2:]
+    img = cp.empty(img_shape, dtype=col.dtype)
+    # tensordot and pooling produce different six-dimensional views. Pass
+    # their actual strides to avoid packing an entire gradient buffer.
+    strides = tuple(np.int64(s // col.itemsize) for s in col.strides)
+    geometry = tuple(map(np.int32, (n, c, h, w, kh, kw, oh, ow, sh, sw, ph, pw)))
+    _call("col2im_f32", (col, img, *geometry, *strides), img.size)
+    return img
 
 
 def _vectorized_conv2d_forward(x, w, b, stride, pad, dilation, standard_3x3):
@@ -282,7 +319,7 @@ def _vectorized_conv2d_forward(x, w, b, stride, pad, dilation, standard_3x3):
             return fn.fft_conv2d_forward(x, w, b)
         if path == "gemm":
             return fn.gemm_conv2d_forward(x, w, b)
-        return fn.im2col_conv2d_forward(x, w, b)
+        return fn.im2col_conv2d_forward(x, w, b, patch_extractor=_vectorized_im2col)
 
 def _check_conv2d_input(x, w):
     if x.ndim != 4 or w.ndim != 4:
@@ -427,7 +464,6 @@ def conv2d_backward(gy, x, w, b=None, stride=1, pad=0, dilation=1):
     else:
         from ..functions import (
             Conv2d as ConvFunction,
-            col2im_array,
             conv2d_backward_input_array,
         )
         from ..core import as_Tensor
@@ -454,10 +490,7 @@ def conv2d_backward(gy, x, w, b=None, stride=1, pad=0, dilation=1):
             # full DonkeyCar run.
             gcol = cp.tensordot(w, gy, axes=(0, 1))
             gcol = cp.rollaxis(gcol, 3)
-            gx = col2im_array(
-                gcol, (n, c, h, wi), (kh, kw), (sh, sw), (ph, pw),
-                to_matrix=False,
-            )
+            gx = _vectorized_col2im(gcol, (n, c, h, wi), (kh, kw), (sh, sw), (ph, pw))
         else:
             gx = conv2d_backward_input_array(
                 gy, w, stride=stride, pad=pad, dilation=dilation,
@@ -466,12 +499,9 @@ def conv2d_backward(gy, x, w, b=None, stride=1, pad=0, dilation=1):
     if use_custom_backward:
         col = im2col_forward(x, w.shape[2:], stride, pad, dilation, True)
     else:
-        # Match the vectorized CuPy baseline for large weight gradients too;
-        # the custom im2col kernel is retained for small operator probes.
-        from ..functions import im2col_array
-        col = im2col_array(
+        col = _vectorized_im2col(
             x, (kh, kw), (sh, sw), (ph, pw), False,
-            dilation=(dh, dw), xp=cp,
+            dilation=(dh, dw),
         )
     if use_custom_backward:
         gmat = gy.transpose(0, 2, 3, 1).reshape(-1, w.shape[0])
@@ -491,8 +521,8 @@ def maxpool_forward(x,kernel,stride=1,pad=0):
     output_size = int(n * c * oh * ow)
     if (not _raw_enabled() or x.dtype != cp.float32
             or output_size > _RAW_CUSTOM_ELEMENTWISE_MAX_SIZE):
-        from ..functions import im2col_array
-        col=im2col_array(x,(kh,kw),(sh,sw),(ph,pw),False,xp=cp).reshape(n,c,kh*kw,oh,ow); return col.max(2),col.argmax(2).astype(cp.int64)
+        col = _vectorized_im2col(x, (kh, kw), (sh, sw), (ph, pw)).reshape(n, c, kh*kw, oh, ow)
+        return col.max(2), col.argmax(2).astype(cp.int64)
     y=cp.empty((n,c,oh,ow),dtype=x.dtype); idx=cp.empty((n,c,oh,ow),dtype=cp.int64); _call("pool_f32",(cp.ascontiguousarray(x),y,idx,n,c,h,w,kh,kw,oh,ow,sh,sw,ph,pw),y.size); return y,idx
 
 @nvtx_annotate("cuda/dispatch/maxpool_backward")
@@ -506,11 +536,10 @@ def maxpool_backward(gy,indexes,input_shape,kernel,stride=1,pad=0):
     # Vectorized CuPy fallback for large maps.  The previous Python loop over
     # every channel and window made the performance guard slower than the
     # kernel it was meant to replace.
-    from ..functions import col2im_array
     flat = cp.zeros((n * c * oh * ow * kh * kw,), dtype=gy.dtype)
     positions = indexes.reshape(-1).astype(cp.int64)
     positions = positions + cp.arange(positions.size, dtype=cp.int64) * (kh * kw)
     flat[positions] = gy.reshape(-1)
     gcol = flat.reshape(n, c, oh, ow, kh, kw)
     gcol = gcol.swapaxes(2, 4).swapaxes(3, 5)
-    return col2im_array(gcol, (n, c, h, w), (kh, kw), (sh, sw), (ph, pw), to_matrix=False)
+    return _vectorized_col2im(gcol, (n, c, h, w), (kh, kw), (sh, sw), (ph, pw))

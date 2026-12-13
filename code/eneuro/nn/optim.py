@@ -205,10 +205,43 @@ class MomentumSGD(Optimizer):
 
             self._state[V_KEY][str(idx)] = _v
     
+if has_cupy:
+    # CuPy compiles this lazily on first use and caches it per device.
+    _adam_update_f32 = cp.ElementwiseKernel(
+        'float32 w, float32 g, float32 v, float32 s, float32 lr, '
+        'float32 b1, float32 b2, float32 eps, float32 corr1, float32 corr2',
+        'float32 w_new, float32 v_new, float32 s_new',
+        '''
+        v_new = b1 * v + (1.0f - b1) * g;
+        s_new = b2 * s + (1.0f - b2) * (g * g);
+        w_new = w - (lr * (v_new / corr1)) / sqrtf(s_new / corr2 + eps);
+        ''',
+        'eneuro_adam_f32',
+        options=('--fmad=false',),  # Match the separate FP32 multiplies and adds.
+    )
+
+
+def _can_fuse_adam(weight, grad, first, second):
+    # Parallel writes must be independent, even if callers supplied array views.
+    if (weight.dtype != np.float32 or grad.dtype != np.float32
+            or grad.shape != weight.shape
+            or not (weight.flags.c_contiguous or weight.flags.f_contiguous)
+            or cp.may_share_memory(weight, grad)):
+        return False
+    return all(moment is None or (
+        isinstance(moment, cp.ndarray) and moment.shape == weight.shape
+        and moment.dtype == np.float32 and not cp.may_share_memory(weight, moment)
+    ) for moment in (first, second))
+
+
 class Adam(Optimizer):
+    """Use a single elementwise GPU update per eligible FP32 parameter by default."""
+
     def __init__(self, params: list[Parameter], lr: float = 0.01,
-                 l2_lambda: float = 0.0, l1_lambda: float = 0.0, beta1: float = 0.9, beta2: float = 0.999, eps = 1e-10):
+                 l2_lambda: float = 0.0, l1_lambda: float = 0.0, beta1: float = 0.9, beta2: float = 0.999, eps = 1e-10,
+                 *, fused: bool = True):
         super().__init__(params, lr, l2_lambda, l1_lambda)
+        self.fused = fused
         self._state.update(beta1=beta1, beta2=beta2, eps=eps)
 
         if S_KEY not in self._state:
@@ -227,6 +260,11 @@ class Adam(Optimizer):
 
         self._state[T_KEY] += 1
         _t = self._state[T_KEY]
+        scalars = (_lr, _b1, _b2, _eps)
+        fuse_gpu = (self.fused and has_cupy
+                    and all(isinstance(x, (int, float, np.integer, np.floating)) for x in scalars)
+                    and 0 <= _b1 <= 1 and 0 <= _b2 <= 1)
+        fused_scalars = None
 
         for idx in range(len(self.params)):
             param = self.params[idx]
@@ -237,6 +275,28 @@ class Adam(Optimizer):
 
             # 应用正则化
             grad = self._apply_regularization(param, param.grad.data)
+
+            if fuse_gpu and xp is not np:
+                key = str(idx)
+                first, second = _vdict.get(key), _sdict.get(key)
+                if _can_fuse_adam(param.data, grad, first, second):
+                    if fused_scalars is None:
+                        lr, b1, b2, eps = map(np.float32, scalars)
+                        # The original GPU path rounds beta and beta**t to FP32.
+                        corr1 = np.float32(1) - np.float32(float(b1) ** _t)
+                        corr2 = np.float32(1) - np.float32(float(b2) ** _t)
+                        fused_scalars = (lr, b1, b2, eps, corr1, corr2)
+                    # A missing moment is a scalar zero. New buffers preserve the
+                    # previous state until all its entries have been read.
+                    new_v, new_s = cp.empty_like(param.data), cp.empty_like(param.data)
+                    _adam_update_f32(
+                        param.data, grad,
+                        np.float32(0) if first is None else first,
+                        np.float32(0) if second is None else second,
+                        *fused_scalars, param.data, new_v, new_s,
+                    )
+                    _vdict[key], _sdict[key] = new_v, new_s
+                    continue
 
             # 将grad和标量转换为与xp匹配的类型
             if xp is not np:

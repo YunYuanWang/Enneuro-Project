@@ -117,6 +117,38 @@ extern "C" __global__ void im2col_f32(
         : 0.0f;
 }
 
+// Gather all overlapping window contributions into one NCHW gradient. Each
+// thread owns its output pixel, so no initialization or atomics are needed.
+extern "C" __global__ void col2im_f32(
+    const float* col, float* img,
+    int n, int channels, int height, int width,
+    int kernel_h, int kernel_w, int out_h, int out_w,
+    int stride_h, int stride_w, int pad_h, int pad_w,
+    int64_t sn, int64_t sc, int64_t skh, int64_t skw, int64_t soh, int64_t sow) {
+    const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= static_cast<int64_t>(n) * channels * height * width) return;
+
+    const int x = static_cast<int>(index % width) + pad_w;
+    const int64_t row = index / width;
+    const int y = static_cast<int>(row % height) + pad_h;
+    const int64_t plane = row / height;
+    const float* patches = col + (plane / channels) * sn + (plane % channels) * sc;
+
+    float sum = 0.0f;
+    // A contributing offset satisfies y = oh * stride_h + kh, and similarly
+    // for x. Visit kh then kw in the same order as the original slice adds.
+    for (int kh = y % stride_h; kh < kernel_h && kh <= y; kh += stride_h) {
+        const int oh = (y - kh) / stride_h;
+        if (oh >= out_h) continue;
+        const float* patch_row = patches + kh * skh + oh * soh;
+        for (int kw = x % stride_w; kw < kernel_w && kw <= x; kw += stride_w) {
+            const int ow = (x - kw) / stride_w;
+            if (ow < out_w) sum += patch_row[kw * skw + ow * sow];
+        }
+    }
+    img[index] = sum;
+}
+
 extern "C" __global__ void pool_f32(
     const float* x, float* y, int64_t* indexes,
     int n, int channels, int height, int width,

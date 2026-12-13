@@ -374,6 +374,39 @@ python -X utf8 (Join-Path $repo 'demos\drive_car_simulator.py') $checkpoint
 
 **整图通过，发生撞墙和踩线**。用户在 Udacity 模拟器中实测，使用增强湖区数据迁移训练的 ResNet34 第 4 轮权重完整通过整张地图，期间发生撞墙和踩线。 [实测记录](../artifacts/automl-car-scheduled/resnet34/run-20261208-114144-210711/simulator_full_map_passed.md)
 
+### 在模拟器窗口观察实时转向热力图
+
+在 PowerShell 中运行下面的命令，即可从指定目录启动模拟器和第 8 轮的湖区 ResNet18。已有的模拟器窗口可直接复用。Unity 启动配置中勾选 **Windowed**，点击 **Play!**，选择湖区赛道和 **Autonomous Mode**。将游戏窗口切到前台。
+
+```powershell
+conda activate EnNeuro
+Set-Location 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent'
+.\demos\start_car_heatmap.ps1 -SimulatorDir 'D:\Undergraduate\WZH\EnNeuro\simulator-windows-64' -Model ResNet18
+```
+
+右上角显示模型实际收到的**中心相机帧**，亮区表示 Grad-CAM 对所选转向方向给出的正向贡献。下方显示该帧的编号、解释方向、实际归一化转向指令、车速和从提交相机帧到完成热图计算的延迟。Unity 主视图可以使用车外追随视角，热图始终贴在生成它的中心相机原帧上。每帧颜色独立归一化。Paddle 的道路裁剪范围之外保留原图。
+
+默认解释该帧指令的方向。精确零转向或所选方向的热图全零时会显示原图并标注。可用 `-Direction left` 或 `-Direction right` 固定解释一个方向，例如在分叉前持续观察左转证据。`-View full` 将叠加图在模拟器客户区内等比放大，仍可用鼠标和键盘操作游戏。切换到其他程序时显示层自动隐藏。
+
+切换模型前，在驾驶服务的 PowerShell 中按 **Ctrl+C**。下例选用第 4 轮 ResNet34 并以全窗观察；将 `-Model` 改为 `Paddle` 即可观察第 3 轮 Paddle Lake。
+
+```powershell
+.\demos\start_car_heatmap.ps1 -SimulatorDir 'D:\Undergraduate\WZH\EnNeuro\simulator-windows-64' -Model ResNet34 -View full
+```
+
+驾驶默认用 GPU，Grad-CAM 用独立 CPU 进程，每秒最多更新 4 张。驾驶服务先发送转向和油门，热图进程空闲时再取最新的一帧。可用 `-Fps 2` 降低刷新率，也可用 `-HeatmapDevice cuda` 让热图和驾驶共享 GPU。直接运行自选权重时，在 `demos/drive_car_simulator.py` 的原命令上加 `--heatmap`，对应参数为 `--heatmap-view`、`--heatmap-direction`、`--heatmap-fps` 和 `--heatmap-device`。
+
+[实际 Unity 游戏窗口截图](../artifacts/live_car_heatmap/unity_lake_live.jpg)
+
+用已录制的中心相机序列可以独立复测 WebSocket 驾驶指令和热图。脚本比较同一批帧在热图开关前后的转向、油门和往返延迟，并用同帧直接计算的 Grad-CAM 核对异步生成图的方向和像素。下面使用湖区数据的分叉段，结果写入 `artifacts/live_car_heatmap/verification`。
+
+```powershell
+$env:CUDA_PATH = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6'
+$env:PATH = "$env:CUDA_PATH\bin;" + $env:PATH
+$env:CUPY_CACHE_DIR = Join-Path $env:TEMP 'eneuro-cupy-live-preview'
+python demos/verify_live_car_heatmap.py --model 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent\artifacts\automl-car-scheduled\resnet18\run-20261208-131051-106505\results\best_model.npz' --data-dir 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data\data_merged_lake_track_20261206' --start-row 11946 --frames 48 --device cuda --heatmap-device cpu
+```
+
 ## 历史 DonkeyCar 转向数据
 
 将历史数据的 JPEG 放在同一个目录中，文件名用 `数字ID_转向角.jpg`，例如 `42_-0.15.jpg`。至少需要三个不同的有效 ID。训练、验证和测试按 ID 顺序划分，相同 ID 的图像进入同一分区。启动脚本训练单输出 ResNet18，并用验证转向 MSE 选参。

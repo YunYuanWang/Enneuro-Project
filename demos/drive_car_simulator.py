@@ -134,7 +134,7 @@ def steer_packet(steering: float, throttle: float) -> str:
     return event_packet("steer", {"steering_angle": str(steering), "throttle": str(throttle)})
 
 
-async def drive_session(websocket, model: DriverModel, image_folder: Path | None):
+async def drive_session(websocket, model: DriverModel, image_folder: Path | None, heatmap=None):
     from websockets.exceptions import ConnectionClosed
 
     url = urlsplit(websocket.request.path)
@@ -176,6 +176,8 @@ async def drive_session(websocket, model: DriverModel, image_folder: Path | None
 
                 frame_number += 1
                 await websocket.send(steer_packet(steering, throttle))
+                if heatmap is not None:
+                    heatmap.submit(sid, frame_number, image, steering, speed)
                 if image_folder is not None:
                     (image_folder / f"{sid}_{frame_number:06d}.jpg").write_bytes(image)
                 if frame_number == 1 or frame_number % 100 == 0:
@@ -184,18 +186,26 @@ async def drive_session(websocket, model: DriverModel, image_folder: Path | None
     except ConnectionClosed:
         pass
     finally:
+        if heatmap is not None:
+            heatmap.end_session(sid)
         LOGGER.info("模拟器已断开，共处理 %d 帧", frame_number)
 
 
-async def serve_simulator(model: DriverModel, image_folder: Path | None):
+async def serve_simulator(model: DriverModel, image_folder: Path | None, heatmap=None):
     from websockets.asyncio.server import serve
 
     async def handle(websocket):
-        await drive_session(websocket, model, image_folder)
+        await drive_session(websocket, model, image_folder, heatmap)
 
     async with serve(handle, HOST, PORT, compression=None, ping_interval=None) as server:
         LOGGER.info("驾驶服务已启动，监听 %s:%d。请在模拟器中选择 Autonomous Mode。", HOST, PORT)
-        await server.serve_forever()
+        if sys.platform == "win32":
+            # In the track menu there may be no socket activity. Periodically
+            # wake the Windows IOCP loop so Python can deliver a console Ctrl+C.
+            while server.is_serving():
+                await asyncio.sleep(.25)
+        else:
+            await server.serve_forever()
 
 
 def main():
@@ -205,7 +215,18 @@ def main():
     parser.add_argument("image_folder", type=Path, nargs="?", help="可选的摄像头图像保存目录")
     parser.add_argument("--check-image", type=Path, help="对一张图片推理并打印模型预测")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="模拟器推理设备")
+    parser.add_argument("--heatmap", action="store_true", help="在模拟器窗口实时叠加当前相机画面的转向 Grad-CAM")
+    parser.add_argument("--heatmap-view", choices=("overlay", "full"), default="overlay",
+                        help="overlay 在右上角显示，full 以中心相机热力图铺满模拟器客户区")
+    parser.add_argument("--heatmap-direction", choices=("auto", "left", "right"), default="auto",
+                        help="auto 按该帧的实际转向指令选择方向，也可固定观察左转或右转")
+    parser.add_argument("--heatmap-fps", type=float, default=4., help="热力图每秒最多更新次数（默认 4）")
+    parser.add_argument("--heatmap-device", choices=("cpu", "cuda"), default="cpu", help="热力图独立进程的计算设备")
     args = parser.parse_args()
+    if args.heatmap and args.check_image:
+        parser.error("--heatmap 用于实时驾驶。离线相机帧验证请运行 verify_live_car_heatmap.py。")
+    if args.heatmap and (not isfinite(args.heatmap_fps) or args.heatmap_fps <= 0):
+        parser.error("--heatmap-fps 必须是正的有限数")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("websockets.server").setLevel(logging.WARNING)
     try:
@@ -217,7 +238,19 @@ def main():
             return
         if args.image_folder is not None:
             args.image_folder.mkdir(parents=True, exist_ok=True)
-        asyncio.run(serve_simulator(model, args.image_folder))
+        heatmap = None
+        if args.heatmap:
+            from car_live_heatmap import LiveHeatmap
+
+            heatmap = LiveHeatmap(checkpoint, device=args.heatmap_device, direction=args.heatmap_direction,
+                                  fps=args.heatmap_fps, view=args.heatmap_view)
+        try:
+            if heatmap is not None:
+                heatmap.start()
+            asyncio.run(serve_simulator(model, args.image_folder, heatmap))
+        finally:
+            if heatmap is not None:
+                heatmap.close()
     except KeyboardInterrupt:
         pass
     except (ImportError, OSError, ValueError, KeyError) as exc:
